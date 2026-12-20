@@ -4318,9 +4318,11 @@ def build_gui(config):
     btns2.pack(fill="x")
     btn(btns2, "导出配置", command=lambda: do_export_config()).pack(side="left", padx=(0, 10))
     btn(btns2, "导入配置", command=lambda: do_import_config()).pack(side="left", padx=(0, 10))
-    btn(btns2, "退出程序", command=lambda: do_exit()).pack(side="right")
+    # 危险操作跟配置管理放一组，和右侧「退出程序」拉开距离，避免误点
+    tk.Frame(btns2, bg="#2a3b55", width=1).pack(side="left", fill="y", padx=(8, 14), pady=2)
     btn(btns2, "恢复出厂设置", kind="danger", command=lambda: do_factory_reset()
-        ).pack(side="right", padx=(0, 10))
+        ).pack(side="left")
+    btn(btns2, "退出程序", command=lambda: do_exit()).pack(side="right")
 
     auto_row = ttk.Frame(ov, padding=(0, 12, 0, 0))
     auto_row.pack(fill="x")
