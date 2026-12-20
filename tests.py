@@ -1,0 +1,490 @@
+# -*- coding: utf-8 -*-
+"""SmartRoute 自测：不启动 GUI / 不开端口，只测纯逻辑。
+
+用法：  python tests.py
+"""
+import base64
+import json
+import socket
+import struct
+import sys
+import threading
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import smartroute as sr
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, extra=""):
+    if cond:
+        PASS.append(name)
+        print("  [OK] %s" % name)
+    else:
+        FAIL.append(name)
+        print("  [FAIL] %s %s" % (name, extra))
+
+
+def fake_engine(resolve_map=None, rules=None):
+    eng = sr.RuleEngine(rules or {"process_rules": {}, "domain_rules": []})
+    if resolve_map is not None:
+        eng.resolve = lambda h: resolve_map.get(h)
+    return eng
+
+
+def test_decide_internal():
+    print("== 分流判定：解析到内网地址必须直连 ==")
+    eng = fake_engine({"localhost.weixin.qq.com": "127.0.0.1",
+                       "intranet.corp": "10.1.2.3",
+                       "lan6.localdomain": "::1"})
+    for host, ip in (("localhost.weixin.qq.com", "127.0.0.1"),
+                     ("intranet.corp", "10.1.2.3"),
+                     ("lan6.localdomain", "::1")):
+        a, why = eng.decide("weixin.exe", host)
+        check("%s -> %s 直连" % (host, ip), a == "direct", "got %s (%s)" % (a, why))
+
+    # 正常的国内/境外判定不受影响
+    eng2 = fake_engine({"www.baidu.com": "180.101.50.242", "github.com": "20.205.243.166"})
+    a, why = eng2.decide("chrome.exe", "www.baidu.com")
+    check("国内域名走直连", a == "direct" and "国内网站" in why, "%s %s" % (a, why))
+    a, why = eng2.decide("chrome.exe", "github.com")
+    check("境外域名走代理", a == "proxy" and "境外网站" in why, "%s %s" % (a, why))
+
+    # 解析失败兜底
+    eng3 = fake_engine({})
+    a, why = eng3.decide("chrome.exe", "www.gov.cn")
+    check(".cn 域名解析失败仍直连", a == "direct", "%s %s" % (a, why))
+
+
+def test_decide_priority():
+    print("== 规则优先级：进程 > 域名 > 智能 ==")
+    rules = {"process_rules": {"chrome.exe": "direct"},
+             "domain_rules": [{"suffix": "google.com", "action": "proxy"}]}
+    eng = sr.RuleEngine(rules)
+    a, why = eng.decide("Chrome.exe", "www.google.com")
+    check("进程规则压过域名规则", a == "direct" and "进程规则" in why, "%s %s" % (a, why))
+    a, why = eng.decide("firefox.exe", "mail.google.com")
+    check("域名规则命中原生后缀", a == "proxy" and "域名规则" in why, "%s %s" % (a, why))
+    a, why = eng.decide("firefox.exe", "notgoogle.com")
+    check("后缀不误匹配", why != "域名规则：.google.com", why)
+    a, why = eng.decide("firefox.exe", "127.0.0.1")
+    check("回环 IP 直连", a == "direct", "%s %s" % (a, why))
+
+
+def test_leak_blocked():
+    print("== 防泄漏开关 leak_blocked ==")
+    saved = json.loads(json.dumps(sr.RULES))
+
+    def setup(**kw):
+        sr.RULES["core"] = {"enabled": kw.get("core", False),
+                            "allow_fallback": kw.get("core_fb", False)}
+        sr.RULES["upstream"] = {"enabled": kw.get("up", True),
+                                "allow_fallback": kw.get("up_fb", True)}
+
+    setup(core=False, up=True, up_fb=True)
+    check("上游开 + 允许直连 -> 不拦截", sr.leak_blocked() is False)
+    setup(core=False, up=True, up_fb=False)
+    check("上游开 + 禁止直连 -> 拦截", sr.leak_blocked() is True)
+    setup(core=False, up=False, up_fb=False)
+    check("上游关着 -> 不拦截（本来就没代理）", sr.leak_blocked() is False)
+    setup(core=True, core_fb=False, up=True, up_fb=True)
+    check("内置节点开 + 不允许回退 -> 拦截", sr.leak_blocked() is True)
+    setup(core=True, core_fb=True, up=True, up_fb=False)
+    check("内置节点独占 -> 不看上游开关", sr.leak_blocked() is False)
+
+    sr.RULES.clear()
+    sr.RULES.update(saved)
+
+
+def test_pac():
+    print("== PAC 生成 ==")
+    saved = json.loads(json.dumps(sr.RULES))
+    sr.PROXY_PORT = 8899
+    sr.RULES["core"] = {"enabled": False, "allow_fallback": False}
+    pac = sr.build_pac().decode("utf-8")
+    check("非严格模式带 DIRECT 兜底", "PROXY 127.0.0.1:8899; DIRECT" in pac)
+    check("内网走 DIRECT", 'return "DIRECT"' in pac)
+    sr.RULES["core"] = {"enabled": True, "allow_fallback": False}
+    pac = sr.build_pac().decode("utf-8")
+    check("严格模式不给 DIRECT 兜底", "PROXY 127.0.0.1:8899;" not in pac)
+    sr.RULES.clear()
+    sr.RULES.update(saved)
+
+
+def test_subscription():
+    print("== 订阅解析 ==")
+    lines = [
+        "trojan://pass123@jp.example.com:443?sni=jp.example.com#%E6%97%A5%E6%9C%AC%E4%B8%9C%E4%BA%AC",
+        "trojan://pass123@0.0.0.0:443#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%2034GB",
+        "trojan://pass123@hk.example.com:443#%E5%AE%98%E7%BD%91%E5%AE%A2%E6%9C%8D",
+        "trojan://pass123@jp.example.com:443#%E9%87%8D%E5%A4%8D%E8%8A%82%E7%82%B9",
+    ]
+    b64 = base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
+    nodes = sr.parse_subscription(b64)
+    names = [n.get("remark") for n in nodes]
+    check("base64 订阅解出 1 个真实节点", len(nodes) == 1, str(names))
+    check("广告节点（0.0.0.0 / 剩余流量 / 官网）被过滤",
+          not any(w in " ".join(str(x) for x in names)
+                  for w in ("剩余", "官网", "客服")), str(names))
+    n = nodes[0] if nodes else {}
+    check("Trojan 字段解析正确",
+          n.get("proto") == "trojan" and n.get("host") == "jp.example.com"
+          and str(n.get("port")) == "443", str(n.get("proto")))
+    check("重复节点去重", len(nodes) == 1)
+    check("Clash YAML 不误当分享链接", sr.parse_subscription("proxies:\n  - name: a") == [])
+
+
+def test_helpers():
+    print("== 工具函数 ==")
+    check("_fmt_rate 0", sr._fmt_rate(0) == "0 B/s", sr._fmt_rate(0))
+    check("_fmt_rate 1536", sr._fmt_rate(1536) == "1.5 KB/s", sr._fmt_rate(1536))
+    check("_fmt_rate 2MB", sr._fmt_rate(2 * 1024 * 1024) == "2.00 MB/s", sr._fmt_rate(2 * 1024 * 1024))
+    check("_parse_host_port 普通", sr._parse_host_port("example.com:8443", 443) == ("example.com", 8443))
+    check("_parse_host_port IPv6", sr._parse_host_port("[2001:db8::1]:443", 443) == ("2001:db8::1", 443))
+    check("_parse_host_port 默认端口", sr._parse_host_port("example.com", 443) == ("example.com", 443))
+    check("_parse_host_port URL", sr._parse_host_port("https://a.com/x", 80) == ("a.com", 443))
+
+    # 预检：端口 1 基本不可能开，应该很快返回 False
+    res = sr._precheck_nodes([{"host": "127.0.0.1", "port": 1},
+                              {"host": "", "port": 0}], timeout=0.4)
+    check("_precheck_nodes 不可达返回 False", res == [False, False], str(res))
+
+
+def test_log_async():
+    print("== 日志异步落盘 ==")
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="sr_log_"))
+    old_dir, old_path = sr.LOG_DIR, sr.LOG_PATH
+    old_q, old_lines = sr._disk_queue, list(sr.LOG_LINES)
+    try:
+        sr.LOG_DIR = tmp
+        sr.LOG_PATH = tmp / "router.log"
+        sr._disk_queue = sr.queue.Queue()
+        sr.LOG_LINES.clear()
+        sr._log_writer[0] = None
+        sr.log("测试一行", "信息")
+        sr.log("测试二行", "自动")
+        sr.flush_log_disk(1.5)
+        txt = sr.LOG_PATH.read_text(encoding="utf-8") if sr.LOG_PATH.exists() else ""
+        check("两行日志都落盘", "测试一行" in txt and "测试二行" in txt, repr(txt))
+        check("LOG_LINES 内存也保留", len(sr.LOG_LINES) == 2)
+    finally:
+        sr.LOG_DIR, sr.LOG_PATH = old_dir, old_path
+        sr._disk_queue = old_q
+        sr.LOG_LINES[:] = old_lines
+        import shutil
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+def test_doh():
+    print("== 安全 DNS（DoH）：查询构造与响应解析 ==")
+    q = sr._doh_build_query("example.com", 1)
+    check("DoH 查询 ID=0 / QDCOUNT=1", q[:2] == b"\x00\x00" and q[4:6] == b"\x00\x01", q[:12].hex())
+    check("DoH 查询带 QNAME", b"\x07example\x03com\x00" in q, q.hex())
+    check("DoH 查询 QT=A", q[-4:] == b"\x00\x01\x00\x01", q[-4:].hex())
+    check("_doh_parse 空数据返回 None", sr._doh_parse(b"") is None)
+
+    hdr = struct.pack(">HHHHHH", 0, 0x8180, 1, 1, 0, 0)
+    ans = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("93.184.216.34")
+    resp = hdr + q[12:] + ans
+    check("_doh_parse 解析 A 记录（含压缩指针）", sr._doh_parse(resp, 1) == "93.184.216.34", str(sr._doh_parse(resp, 1)))
+
+    q6 = sr._doh_build_query("example.com", 28)
+    ans6 = b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2606:2800:220:1:248:1893:25c8:1946")
+    resp6 = struct.pack(">HHHHHH", 0, 0x8180, 1, 1, 0, 0) + q6[12:] + ans6
+    check("_doh_parse 解析 AAAA 记录", sr._doh_parse(resp6, 28) == "2606:2800:220:1:248:1893:25c8:1946", str(sr._doh_parse(resp6, 28)))
+
+    nx = struct.pack(">HHHHHH", 0, 0x8183, 1, 0, 0, 0) + q[12:]
+    check("_doh_parse NXDOMAIN 返回 None", sr._doh_parse(nx, 1) is None)
+
+    eng = sr.RuleEngine({"process_rules": {}, "domain_rules": [], "dns": {"safe": True}})
+    orig = sr._doh_resolve
+    called = []
+
+    def fake_doh(host, cfg=None, timeout=3.5):
+        called.append(host)
+        return "1.2.3.4"
+    try:
+        sr._doh_resolve = fake_doh
+        ip = eng.resolve("doh.test")
+    finally:
+        sr._doh_resolve = orig
+    check("dns.safe 打开时 resolve 走 DoH", ip == "1.2.3.4" and called == ["doh.test"], "%s %s" % (ip, called))
+    eng2 = sr.RuleEngine({"process_rules": {}, "domain_rules": []})
+    check("默认不走 DoH", not (eng2.raw.get("dns") or {}).get("safe"))
+
+
+def test_update():
+    print("== 在线更新：只检查、提示，不自动安装 ==")
+    check("版本号比较", sr._ver_tuple("2.10") > sr._ver_tuple("2.2")
+          and sr._ver_tuple("v2.2.0") == sr._ver_tuple("2.2"))
+    m = sr.parse_manifest('{"version":"2.3","url":"https://x/a.exe","sha256":"ABC","notes":"新功能"}')
+    check("清单解析", m["version"] == "2.3" and m["sha256"] == "abc" and m["notes"] == "新功能", str(m))
+    for bad in ("nope", '{"url":"x"}', "[]"):
+        raised = False
+        try:
+            sr.parse_manifest(bad)
+        except ValueError:
+            raised = True
+        check("非法清单报错：%s" % bad[:16], raised)
+    has_new, m2, err = sr.check_update("https://x/update.json",
+                                       fetcher=lambda u: '{"version":"9.9","url":"https://x/a.exe","notes":"n"}')
+    check("有新版本 → has_new True", has_new and m2["version"] == "9.9" and not err, "%s %s %s" % (has_new, m2, err))
+    has_new, m2, err = sr.check_update("https://x/update.json", fetcher=lambda u: '{"version":"0.1"}')
+    check("旧版本 → has_new False", has_new is False and not err, "%s %s" % (has_new, err))
+    has_new, m2, err = sr.check_update("")
+    check("没配地址给出提示", has_new is False and "还没配置" in err, str(err))
+
+    def boom(u):
+        raise RuntimeError("断网")
+    has_new, m2, err = sr.check_update("https://x/update.json", fetcher=boom)
+    check("拉取失败返回错误", has_new is False and "断网" in err, str(err))
+
+
+def test_import_export():
+    print("== 配置导出 / 导入 ==")
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="sr_cfg_"))
+    saved = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.RULES["process_rules"] = {"demo.exe": "proxy"}
+        out = tmp / "cfg.json"
+        sr.export_config(out)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        check("导出文件带 rules", isinstance(data.get("rules"), dict)
+              and data["rules"]["process_rules"].get("demo.exe") == "proxy")
+        rules = sr.load_config_file(out)
+        check("导出的文件能原样导入", rules["process_rules"].get("demo.exe") == "proxy")
+        rules2 = sr.validate_import_config({"process_rules": {"a.exe": "direct"}})
+        check("也接受裸 rules 对象", rules2["process_rules"] == {"a.exe": "direct"})
+        rules3 = sr.validate_import_config({"rules": {"domain_rules": []}})
+        check("保留空 domain_rules 列表", rules3 == {"domain_rules": []})
+        for junk in ([], {"foo": 1}, {"rules": []}, {"process_rules": []}):
+            raised = False
+            try:
+                sr.validate_import_config(junk)
+            except ValueError:
+                raised = True
+            check("拒绝非法导入：%s" % str(junk)[:24], raised)
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved)
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+def test_upstream_auth():
+    print("== 上游代理认证 ==")
+    saved = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.RULES["core"] = {"enabled": False}
+        sr.RULES["upstream"] = {"enabled": True, "auth_user": "bob", "auth_pass": "s3cret"}
+        u, pw = sr._upstream_auth(("192.168.1.2", 8080, "http"))
+        check("普通上游取到账号密码", (u, pw) == ("bob", "s3cret"), "%s %s" % (u, pw))
+        u2, p2 = sr._upstream_auth(("127.0.0.1", sr.CORE_HTTP_PORT, "http"))
+        check("内置节点本地端口不发认证", (u2, p2) == ("", ""), "%s %s" % (u2, p2))
+        line = sr._http_auth_line("bob", "s3cret")
+        expect = "Proxy-Authorization: Basic " + base64.b64encode(b"bob:s3cret").decode()
+        check("HTTP Basic 认证头正确", line == expect, line)
+        pkt = sr._socks_auth_packet("bob", "s3cret")
+        check("SOCKS5 认证包符合 RFC1929", pkt == b"\x01\x03bob\x06s3cret", str(pkt))
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        got = {}
+
+        def serve():
+            c, _ = srv.accept()
+            try:
+                got["hello"] = c.recv(16)
+                c.sendall(b"\x05\x02")
+                got["auth"] = c.recv(64)
+                c.sendall(b"\x01\x00")
+                got["req"] = c.recv(64)
+                c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            finally:
+                c.close()
+                srv.close()
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        s = sr._connect_upstream(("127.0.0.1", port, "socks"), "93.184.216.34", 443)
+        got["ok"] = s is not None
+        s.close()
+        t.join(timeout=3)
+        check("SOCKS5 上游认证握手成功",
+              got.get("hello", b"").startswith(b"\x05\x02")
+              and got.get("auth") == b"\x01\x03bob\x06s3cret" and got.get("ok"), str(got))
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved)
+
+
+def test_guard_health_helpers():
+    print("== 守护 / 体检 辅助 ==")
+    st = sr.read_system_proxy()
+    check("read_system_proxy 返回四个键",
+          set(st.keys()) == {"ProxyEnable", "ProxyServer", "AutoConfigURL", "ProxyOverride"}, str(st.keys()))
+    saved = json.loads(json.dumps(sr.RULES))
+    old_eng = sr.RULES_ENGINE
+    o1, o2, o3 = sr._http_get_via, sr.fetch_exit_ip, sr._tcp_open
+    try:
+        sr.RULES["dns"] = {"safe": True}
+        check("dns_cfg 补默认值", sr.dns_cfg()["safe"] is True and sr.dns_cfg()["server"].startswith("https://"))
+        sr.RULES.pop("guard", None)
+        check("guard_cfg 默认开启", sr.guard_cfg()["enabled"] is True)
+        sr.RULES.pop("update", None)
+        uc = sr.update_cfg()
+        check("update_cfg 默认关闭自动检查", uc["auto_check"] is False and uc["manifest"] == "")
+
+        class _FakeEng:
+            def resolve(self, h):
+                return "110.242.68.66"
+        sr.RULES_ENGINE = _FakeEng()
+        sr._http_get_via = lambda url, proxy=None, timeout=6, limit=1024: (False, 0, 1, "offline")
+        sr.fetch_exit_ip = lambda proxy=None, timeout=5: "1.2.3.4" if proxy is None else "5.6.7.8"
+        sr._tcp_open = lambda host, port, timeout=0.5: False
+        res = sr.run_health_checks()
+        names = [r[0] for r in res]
+        check("体检返回 9 项且状态合法",
+              len(res) == 9 and all(r[1] in ("ok", "warn", "bad", "info") for r in res), str(names))
+        check("体检包含关键项",
+              any("系统代理" in n for n in names) and any("出口 IP" in n for n in names)
+              and any("DNS" in n for n in names), str(names))
+        d = dict((r[0], r[1]) for r in res)
+        check("代理出口与直连不同 → 出口 IP 项判定 ok", d.get("出口 IP 对比") == "ok", str(d))
+        check("引号引擎端口不通 → 分流引擎项判 bad", d.get("分流引擎 8899") == "bad", str(d))
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved)
+        sr._http_get_via, sr.fetch_exit_ip, sr._tcp_open = o1, o2, o3
+        sr.RULES_ENGINE = old_eng
+
+
+def test_lang():
+    print("== 界面语言 中文 / English ==")
+    old = sr.LANG[0]
+    saved = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.LANG[0] = "zh"
+        check("中文下 L 原样返回", sr.L("直连") == "直连" and sr.L("不存在的词") == "不存在的词")
+        check("中文下 action_cn 是中文", sr.action_cn("direct") == "直连" and sr.action_cn(None) == "智能（默认）")
+        sr.LANG[0] = "en"
+        check("英文下 L 查表", sr.L("直连") == "Direct" and sr.L("一键体检") == "Health Check")
+        check("英文下未知词退回原文", sr.L("不存在的词") == "不存在的词")
+        tpl = sr.L("已是最新版本（v%s）")
+        check("英文下带占位符模板可格式化", tpl == "You're up to date (v%s)" and tpl % "2.2" == "You're up to date (v2.2)", tpl)
+        check("英文下 action_cn 是英文", sr.action_cn("proxy") == "Proxy" and sr.action_cn(None) == "Smart (default)")
+        check("英文下 node_summary 空节点提示", sr.node_summary({}) == "No node configured", sr.node_summary({}))
+        sr.RULES.clear()
+        sr.RULES.update({"core": {"enabled": False}, "upstream": {"enabled": False}})
+        check("英文下 upstream_text 本地化",
+              sr.upstream_text() == "Upstream disabled (proxy traffic goes direct)", sr.upstream_text())
+        sr.RULES.clear()
+        sr.RULES.update({"core": {"enabled": False}, "upstream": {"enabled": True, "mode": "auto"},
+                         "upstream_text_test": 1})
+        check("英文下 core_status_text 本地化", sr.core_status_text() == "Built-in node disabled", sr.core_status_text())
+    finally:
+        sr.LANG[0] = old
+        sr.RULES.clear()
+        sr.RULES.update(saved)
+
+
+def _make_range_server(payload, support_range=True):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            if support_range and rng and rng.startswith("bytes="):
+                st, _, en = rng[6:].partition("-")
+                st = int(st) if st else 0
+                en = int(en) if en else len(payload) - 1
+                en = min(en, len(payload) - 1)
+                part = payload[st:en + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (st, en, len(payload)))
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(part)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                if support_range:
+                    self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def test_smart_download():
+    print("== 下载加速：智能选路 + 多连接分段 ==")
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="sr_dl_"))
+    payload = b"SmartRoute-download-test-" * 45000        # ~1.2 MB
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    old_eng = sr.RULES_ENGINE
+
+    class _FakeEng:
+        def decide(self, proc, host):
+            return ("proxy", "x") if host.endswith("github.com") else ("direct", "x")
+    try:
+        sr.RULES_ENGINE = _FakeEng()
+        check("选路：海外域名 → 走代理", sr._route_for_url("https://github.com/a/b.exe") == "proxy")
+        check("选路：国内域名 → 直连", sr._route_for_url("https://www.baidu.com/a.exe") == "direct")
+        check("选路：本机地址 → 直连", sr._route_for_url("http://127.0.0.1:1/a.exe") == "direct")
+        sr.RULES_ENGINE = old_eng
+
+        srv, port = _make_range_server(payload, support_range=True)
+        dest = tmp / "a.bin"
+        seen = []
+        res = sr.smart_download("http://127.0.0.1:%d/a.bin" % port, str(dest), parts=4,
+                                progress=lambda d, t, r, n: seen.append((d, t, r, n)))
+        srv.shutdown()
+        srv.server_close()
+        check("分段下载成功", bool(res["ok"]) and dest.exists(), str(res))
+        check("内容与原始一致", dest.exists() and dest.read_bytes() == payload)
+        check("真的走了多连接分段", res.get("parts") == 4, str(res.get("parts")))
+        check("进度回调上报到 100%", bool(seen) and seen[-1][0] == len(payload), str(seen[-1:]))
+        check("选路为直连（本机）", res.get("route") == "direct", str(res.get("route")))
+
+        srv2, port2 = _make_range_server(payload, support_range=False)
+        dest2 = tmp / "b.bin"
+        res2 = sr.smart_download("http://127.0.0.1:%d/b.bin" % port2, str(dest2), parts=4)
+        srv2.shutdown()
+        srv2.server_close()
+        check("不支持 Range 时单连接流式下载",
+              bool(res2["ok"]) and dest2.read_bytes() == payload and res2["parts"] == 1, str(res2))
+
+        res3 = sr.smart_download("http://127.0.0.1:1/none.bin", str(tmp / "c.bin"))
+        check("连不上 → 返回失败不抛异常", res3["ok"] is False and bool(res3["err"]), str(res3))
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+        sr.RULES_ENGINE = old_eng
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+if __name__ == "__main__":
+    for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
+               test_pac, test_subscription, test_helpers, test_log_async,
+               test_doh, test_update, test_import_export, test_upstream_auth,
+               test_guard_health_helpers, test_lang, test_smart_download):
+        fn()
+    print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
+    if FAIL:
+        print("失败项：", FAIL)
+    sys.exit(1 if FAIL else 0)

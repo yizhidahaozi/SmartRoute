@@ -1,0 +1,500 @@
+{
+  "listen": {
+    "http": "127.0.0.1:8899",
+    "socks": "127.0.0.1:1080"
+  },
+  "upstream": {
+    "host": "auto",
+    "http_port": 0,
+    "socks_port": 0,
+    "mode": "auto",
+    "extra_ports": [],
+    "auto_discover": true,
+    "source": "auto",
+    "port_sources": {}
+  },
+  "timing": {
+    "preferred_timeout_ms": 300,
+    "total_timeout_ms": 6000,
+    "cache_ttl_sec": 600
+  },
+  "process_rules": {
+    "doubao.exe": "direct",
+    "doubao_client.exe": "direct",
+    "feishu.exe": "direct",
+    "lark.exe": "direct",
+    "wps.exe": "direct",
+    "wechat.exe": "direct",
+    "svchost.exe": "direct",
+    "lsass.exe": "direct",
+    "services.exe": "direct",
+    "wininit.exe": "direct",
+    "winlogon.exe": "direct",
+    "csrss.exe": "direct",
+    "smss.exe": "direct",
+    "MsMpEng.exe": "direct",
+    "SecurityHealthService.exe": "direct",
+    "spoolsv.exe": "direct",
+    "SearchIndexer.exe": "direct",
+    "SearchApp.exe": "direct",
+    "RuntimeBroker.exe": "direct",
+    "dllhost.exe": "direct",
+    "conhost.exe": "direct",
+    "dwm.exe": "direct",
+    "audiodg.exe": "direct",
+    "fontdrvhost.exe": "direct",
+    "WUDFHost.exe": "direct",
+    "sihclient.exe": "direct",
+    "TiWorker.exe": "direct",
+    "TrustedInstaller.exe": "direct",
+    "studio64.exe": "proxy",
+    "studio.exe": "proxy"
+  },
+  "domain_rules": [
+    {
+      "suffix": "doubao.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "doubaocdn.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bytedance.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bytedance.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "bytedns.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "snssdk.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "volccdn.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "ibytedtos.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "feishu.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "larksuite.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "larkoffice.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "qq.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "tencent.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "aliyun.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "aliyuncs.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "taobao.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "tmall.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "alicdn.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "baidu.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bdstatic.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "jd.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bilibili.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "hdslb.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "xiaohongshu.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "zhihu.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "weibo.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "163.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "gitee.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "wps.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "dingtalk.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "xiaomi.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "huawei.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "amap.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "meituan.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "pinduoduo.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "google.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "youtube.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "github.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "openai.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "x.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "microsoft.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "microsoft.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "live.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "live.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "msn.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bing.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "bing.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "msedge.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "windows.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "windowsupdate.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "office.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "office.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "sharepoint.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "skype.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "digicert.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "globalsign.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "usertrust.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "lencr.org",
+      "action": "direct"
+    },
+    {
+      "suffix": "pki.goog",
+      "action": "direct"
+    },
+    {
+      "suffix": "sectigo.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "verisign.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "thawte.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "geotrust.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "comodoca.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "sina.com.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "sina.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "sohu.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "126.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "netease.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "ifeng.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "360.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "sogou.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "sogoucdn.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "csdn.net",
+      "action": "direct"
+    },
+    {
+      "suffix": "gov.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "edu.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "12306.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "alipay.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "antgroup.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "douyin.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "toutiao.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "kuaishou.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "huaweicloud.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "tencentcloud.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "myqcloud.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "ctrip.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "ele.me",
+      "action": "direct"
+    },
+    {
+      "suffix": "mi.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "oppo.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "vivo.com.cn",
+      "action": "direct"
+    },
+    {
+      "suffix": "honor.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "lenovo.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "midea.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "haier.com",
+      "action": "direct"
+    },
+    {
+      "suffix": "githubusercontent.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "githubassets.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "github.io",
+      "action": "proxy"
+    },
+    {
+      "suffix": "twitter.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "t.co",
+      "action": "proxy"
+    },
+    {
+      "suffix": "googleapis.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "gstatic.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "googlevideo.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "npmjs.com",
+      "action": "proxy"
+    },
+    {
+      "suffix": "gradle.org",
+      "action": "proxy"
+    },
+    {
+      "suffix": "shodan.io",
+      "action": "proxy"
+    }
+  ],
+  "default": "auto",
+  "core": {
+    "enabled": false,
+    "node": {},
+    "http_port": 20809,
+    "socks_port": 20808,
+    "allow_fallback": false,
+    "exe": "",
+    "link": ""
+  },
+  "dns": {
+    "safe": false,
+    "server": "https://1.1.1.1/dns-query",
+    "via_proxy": true
+  },
+  "guard": {
+    "enabled": true
+  },
+  "update": {
+    "manifest": "",
+    "auto_check": false,
+    "last_check": 0,
+    "latest": ""
+  },
+  "lang": "zh"
+}

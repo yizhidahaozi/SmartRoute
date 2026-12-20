@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 构建产物
+build/
+dist/
+
+# 运行期目录（配置快照、日志、下载的更新包、节点内核运行文件）
+核心/
+日志/
+备份/
+更新/
+*.log
