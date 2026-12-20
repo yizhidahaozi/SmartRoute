@@ -268,6 +268,7 @@ EN = {
     "保存地址": "Save URL",
     "更新清单地址已保存": "Manifest URL saved",
     "立即检查": "Check Now",
+    "功能导航": "Navigation",
     "点「立即检查」联网核对最新版本。": "Click “Check Now” to check for the latest version online.",
     "上次检查发现新版本 v%s（当前 v%s）。点「立即检查」获取下载链接与更新说明。":
         "Last check found v%s available (current v%s). Click “Check Now” for the download link and notes.",
@@ -4203,12 +4204,72 @@ def build_gui(config):
     ttk.Label(stats, textvariable=count_var, style="Muted.TLabel").pack(side="right")
     ttk.Label(stats, textvariable=traffic_var, style="Muted.TLabel").pack(side="right", padx=(0, 18))
 
-    nb = ttk.Notebook(root)
-    nb.pack(fill="both", expand=True, padx=18, pady=4)
+    # ---------- 左侧导航栏 + 右侧内容区 ----------
+    shell = ttk.Frame(root)
+    shell.pack(fill="both", expand=True, padx=16, pady=4)
+    nav = tk.Frame(shell, bg=CARD, width=152)
+    nav.pack(side="left", fill="y", padx=(0, 12))
+    nav.pack_propagate(False)
+    tk.Label(nav, text="SmartRoute", bg=CARD, fg=FG, anchor="w",
+             font=("微软雅黑", 12, "bold"), padx=14, pady=2).pack(fill="x", pady=(12, 0))
+    tk.Label(nav, text="功能导航", bg=CARD, fg=MUTED, anchor="w",
+             font=("微软雅黑", 8), padx=14, pady=2).pack(fill="x", pady=(0, 8))
+    tk.Frame(nav, bg="#22324d", height=1).pack(fill="x", padx=10, pady=(0, 6))
+    content = ttk.Frame(shell)
+    content.pack(side="left", fill="both", expand=True)
+    _pages = []
+    _nav_rows = {}
+    _cur_page = {"f": None}
+
+    def _show_page(frame):
+        _cur_page["f"] = frame
+        for f, _t in _pages:
+            if f is frame:
+                f.pack(fill="both", expand=True)
+            else:
+                f.pack_forget()
+        for f, (row, bar, lb) in _nav_rows.items():
+            if f is frame:
+                row.configure(bg="#1d4f80")
+                bar.configure(bg=ACCENT)
+                lb.configure(bg="#1d4f80", fg="#ffffff", font=("微软雅黑", 10, "bold"))
+            else:
+                row.configure(bg=CARD)
+                bar.configure(bg=CARD)
+                lb.configure(bg=CARD, fg=FG, font=("微软雅黑", 10))
+
+    def _register_page(frame, title):
+        """在左侧导航栏里加一项，点击切到对应页面；第一项默认显示"""
+        row = tk.Frame(nav, bg=CARD, cursor="hand2")
+        row.pack(fill="x", pady=1)
+        bar = tk.Frame(row, bg=CARD, width=3)
+        bar.pack(side="left", fill="y")
+        lb = tk.Label(row, text=title, bg=CARD, fg=FG, anchor="w",
+                      font=("微软雅黑", 10), padx=12, pady=10, cursor="hand2")
+        lb.pack(side="left", fill="x", expand=True)
+        _nav_rows[frame] = (row, bar, lb)
+        _pages.append((frame, title))
+
+        def hover_on(_e):
+            if _cur_page["f"] is not frame:
+                row.configure(bg="#182740")
+                lb.configure(bg="#182740")
+
+        def hover_off(_e):
+            if _cur_page["f"] is not frame:
+                row.configure(bg=CARD)
+                lb.configure(bg=CARD)
+
+        for w in (row, bar, lb):
+            w.bind("<Button-1>", lambda e, f=frame: _show_page(f))
+            w.bind("<Enter>", hover_on)
+            w.bind("<Leave>", hover_off)
+        if _cur_page["f"] is None:
+            _show_page(frame)
 
     # ---------- 智能总览 ----------
-    ov = ttk.Frame(nb, padding=14)
-    nb.add(ov, text="智能总览")
+    ov = ttk.Frame(content, padding=14)
+    _register_page(ov, "智能总览")
     card = ttk.Frame(ov, style="Card.TFrame", padding=18)
     card.pack(fill="x")
     ttk.Label(card, text="程序已在后台全自动运行", font=("微软雅黑", 14, "bold"),
@@ -4300,15 +4361,15 @@ def build_gui(config):
                  parent_bg=BG).pack(side="left", padx=(24, 0))
 
     # ---------- 进程分流（附加功能） ----------
-    proc_tab = ttk.Frame(nb, padding=12)
-    nb.add(proc_tab, text="进程分流")
+    proc_tab = ttk.Frame(content, padding=12)
+    _register_page(proc_tab, "进程分流")
     proc_tab.rowconfigure(1, weight=1)   # 只有表格行可伸缩
     proc_tab.columnconfigure(0, weight=1)
 
     ttk.Label(proc_tab,
               text="附加功能：从运行中的软件里直接勾选，不用手写进程名。"
                    "处理方式：直连 = 不经过代理，代理 = 走你的代理软件，智能（默认）= 自动判断",
-              foreground=MUTED, wraplength=820).grid(row=0, column=0, sticky="w", pady=(0, 10))
+              foreground=MUTED, wraplength=760).grid(row=0, column=0, sticky="w", pady=(0, 10))
 
     # 表格容器：只占第 1 行，不抢占底部空间
     tree_box = ttk.Frame(proc_tab, style="Card.TFrame")
@@ -4350,13 +4411,14 @@ def build_gui(config):
         ).grid(row=0, column=4, sticky="ew", padx=(6, 0))
 
     # ---------- 域名规则 ----------
-    dom_tab = ttk.Frame(nb, padding=12)
-    nb.add(dom_tab, text="域名规则")
+    # ---------- 域名规则 ----------
+    dom_tab = ttk.Frame(content, padding=12)
+    _register_page(dom_tab, "域名规则")
     dom_tab.rowconfigure(1, weight=1)
     dom_tab.columnconfigure(0, weight=1)
     ttk.Label(dom_tab, text="规则越具体越优先：进程规则 > 域名规则 > 智能判断。"
                            "处理方式：直连 = 不经过代理，代理 = 走你的代理软件",
-              foreground=MUTED, wraplength=940).grid(row=0, column=0, sticky="w", pady=(0, 10))
+              foreground=MUTED, wraplength=760).grid(row=0, column=0, sticky="w", pady=(0, 10))
     dom_box = ttk.Frame(dom_tab, style="Card.TFrame")
     dom_box.grid(row=1, column=0, sticky="nsew")
     dom_box.rowconfigure(0, weight=1)
@@ -4380,8 +4442,8 @@ def build_gui(config):
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
     # ---------- 内置节点（融合 v2rayN 节点能力）----------
-    node_tab = ttk.Frame(nb, padding=16)
-    nb.add(node_tab, text="内置节点")
+    node_tab = ttk.Frame(content, padding=16)
+    _register_page(node_tab, "内置节点")
     node_tab.columnconfigure(0, weight=1)
 
     ttk.Label(node_tab,
@@ -4530,12 +4592,12 @@ def build_gui(config):
                  width=46, height=24).pack(side="left", padx=(12, 0))
 
     # ---------- 上游节点 ----------
-    up_tab = ttk.Frame(nb, padding=16)
-    nb.add(up_tab, text="上游节点")
+    up_tab = ttk.Frame(content, padding=16)
+    _register_page(up_tab, "上游节点")
     ttk.Label(up_tab,
               text="上游 = 你要借道的那台代理（局域网里的路由器、另一台电脑、别的代理软件）。"
                    "它和「内置节点」二选一：内置节点一开，上游自动让位，绝不叠加使用。",
-              foreground=MUTED, wraplength=840).pack(anchor="w", pady=(0, 12))
+              foreground=MUTED, wraplength=740).pack(anchor="w", pady=(0, 12))
 
     up_en_var = tk.BooleanVar(value=bool(up_cfg().get("enabled", True)))
     up_excl_var = tk.StringVar(value="")
@@ -4630,8 +4692,8 @@ def build_gui(config):
         _w.bind("<Return>", save_up_auth)
 
     # ---------- 日志 ----------
-    log_tab = ttk.Frame(nb, padding=12)
-    nb.add(log_tab, text="运行日志")
+    log_tab = ttk.Frame(content, padding=12)
+    _register_page(log_tab, "运行日志")
     log_tab.rowconfigure(0, weight=1)
     log_tab.columnconfigure(0, weight=1)
     log_box = ttk.Frame(log_tab, style="Card.TFrame")
