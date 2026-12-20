@@ -276,6 +276,9 @@ EN = {
     "复制下载链接": "Copy Link",
     "已复制下载链接": "Download link copied",
     "下载新版本（智能加速）": "Download Update (smart speed-up)",
+    "下载 v%s 安装包（智能加速）": "Download v%s Installer (smart speed-up)",
+    "需要重装或换机时，也可以直接下载 v%s 安装包（同样走智能加速）。":
+        "To reinstall or switch PCs, you can also download the v%s installer (same smart speed-up).",
     # —— 下载加速 / 导入导出提示 ——
     "正在下载 v%s：%d%%（%s / %s）· %s · %s": "Downloading v%s: %d%% (%s / %s) · %s · %s",
     "经代理": "via proxy",
@@ -5349,6 +5352,20 @@ def build_gui(config):
             for w in links.winfo_children():
                 w.destroy()
 
+        def show_links(m, dl_label):
+            """按清单里的链接摆按钮：下载（智能加速）、打开下载页、复制链接"""
+            clear_links()
+            if m.get("url") and not dl_state["busy"]:
+                btn(links, dl_label, kind="go",
+                    command=lambda: do_download(m)).pack(side="left", pady=(8, 0))
+            if m.get("page") or m.get("url"):
+                btn(links, "打开下载页",
+                    command=lambda: webbrowser.open(m.get("page") or m.get("url"))
+                    ).pack(side="left", padx=(8, 0), pady=(8, 0))
+            if m.get("url"):
+                btn(links, "复制下载链接", command=lambda: copy_link(m["url"])
+                    ).pack(side="left", padx=(8, 0), pady=(8, 0))
+
         def show_result(has_new, m, err, record=True):
             if not dlg.winfo_exists():
                 return
@@ -5364,9 +5381,14 @@ def build_gui(config):
                 save_rules_quiet()
             if not has_new:
                 result_lbl.configure(fg=GREEN)
-                result_var.set(L("已是最新版本（v%s）") % APP_VERSION)
+                txt = L("已是最新版本（v%s）") % APP_VERSION
+                if record and m and m.get("url"):
+                    txt += "\n" + L("需要重装或换机时，也可以直接下载 v%s 安装包（同样走智能加速）。") % m["version"]
+                result_var.set(txt)
                 if record:
                     log("检查更新：已是最新版本（v%s）" % APP_VERSION, "自动")
+                if record and m and m.get("url"):
+                    show_links(m, "下载 v%s 安装包（智能加速）" % m["version"])
                 return
             result_lbl.configure(fg=AMBER)
             txt = L("发现新版本 v%s（当前 v%s）。是否升级由你决定。") % (m["version"], APP_VERSION)
@@ -5378,17 +5400,7 @@ def build_gui(config):
             result_var.set(txt)
             if record:
                 log("检查更新：发现新版本 v%s（当前 v%s），未自动安装" % (m["version"], APP_VERSION), "自动")
-            clear_links()
-            if m.get("url") and not dl_state["busy"]:
-                btn(links, "下载新版本（智能加速）", kind="go",
-                    command=lambda: do_download(m)).pack(side="left", pady=(8, 0))
-            if m.get("page") or m.get("url"):
-                btn(links, "打开下载页",
-                    command=lambda: webbrowser.open(m.get("page") or m.get("url"))
-                    ).pack(side="left", padx=(8, 0), pady=(8, 0))
-            if m.get("url"):
-                btn(links, "复制下载链接", command=lambda: copy_link(m["url"])
-                    ).pack(side="left", padx=(8, 0), pady=(8, 0))
+            show_links(m, "下载新版本（智能加速）")
 
         def show_dl_done(res, m):
             dl_state["busy"] = False
