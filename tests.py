@@ -243,6 +243,32 @@ def test_update():
     has_new, m2, err = sr.check_update("https://x/update.json", fetcher=boom)
     check("拉取失败返回错误", has_new is False and "断网" in err, str(err))
 
+    saved_u = sr.RULES.get("update")
+    try:
+        sr.RULES.pop("update", None)
+        uc = sr.update_cfg()
+        check("update_cfg 默认无缓存新版", uc["latest_info"] == {} and sr.cached_new_update() == ("", {}))
+        uc["latest"] = "0.1"
+        uc["latest_info"] = {"version": "0.1", "url": "https://x/a.exe"}
+        check("旧版本缓存不算新版", sr.cached_new_update() == ("", {}))
+        uc["latest"] = "9.9"
+        uc["latest_info"] = {"version": "9.9", "url": "https://x/a.exe", "notes": "n"}
+        v, info = sr.cached_new_update()
+        check("缓存的新版本不联网也能直接取出", v == "9.9" and info.get("url") == "https://x/a.exe",
+              "%s %s" % (v, info))
+        uc["latest"] = "9.9"
+        uc["latest_info"] = {}
+        v, info = sr.cached_new_update()
+        check("只有版本号没有清单也能识别新版", v == "9.9" and info == {}, "%s %s" % (v, info))
+        uc["latest"] = "0.1"
+        uc["latest_info"] = {"version": "9.9"}
+        check("缓存清单里的版本优先于 latest", sr.cached_new_update()[0] == "9.9")
+    finally:
+        if saved_u is None:
+            sr.RULES.pop("update", None)
+        else:
+            sr.RULES["update"] = saved_u
+
 
 def test_import_export():
     print("== 配置导出 / 导入 ==")
