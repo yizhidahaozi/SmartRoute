@@ -35,6 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
 APP_VERSION = "2.2"
+# 在线更新清单（只检查、只提示；跟着仓库 main 分支的 update.json 走，发新版时改它即可）
+UPDATE_MANIFEST = "https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json"
 
 # ============================================================
 # 界面语言：zh 中文（默认）/ en English
@@ -249,9 +251,9 @@ EN = {
         "Current version v%s. Check & notify only — upgrading is your choice; never forced, never silent.",
     "更新清单地址：": "Manifest URL: ",
     '清单就是一个 JSON 文件：{"version":"2.3","url":"下载地址","page":"发布页","sha256":"可选","notes":"更新说明"}\n'
-    '放到 GitHub / 任意可直接访问的网址都行；留空就不检查。':
+    '默认已填官方清单（GitHub 上的 update.json）；也可换成自己的地址，清空就不检查。':
         'Manifest is a JSON file: {"version":"2.3","url":"download url","page":"release page","sha256":"optional","notes":"what\'s new"}\n'
-        'Host it on GitHub or any reachable URL; leave empty to disable.',
+        'Prefilled with the official update.json on GitHub; paste your own URL or clear it to disable.',
     "启动时自动检查（仅提示，不安装）": "Auto-check on start (notify only)",
     "还没配置更新清单地址（填一个 JSON 清单的网址，例如 GitHub 上的 raw 链接）":
         "No manifest URL configured (paste a JSON manifest link, e.g. a GitHub raw URL)",
@@ -1565,7 +1567,7 @@ def update_cfg():
     if not isinstance(u, dict):
         u = {}
         RULES["update"] = u
-    u.setdefault("manifest", "")
+    u.setdefault("manifest", UPDATE_MANIFEST)
     u.setdefault("auto_check", False)
     u.setdefault("last_check", 0)
     u.setdefault("latest", "")
@@ -5243,7 +5245,7 @@ def build_gui(config):
         ent.pack(side="left", padx=(4, 0), ipady=4)
         tk.Label(dlg,
                  text=L('清单就是一个 JSON 文件：{"version":"2.3","url":"下载地址","page":"发布页","sha256":"可选","notes":"更新说明"}\n'
-                        '放到 GitHub / 任意可直接访问的网址都行；留空就不检查。'),
+                        '默认已填官方清单（GitHub 上的 update.json）；也可换成自己的地址，清空就不检查。'),
                  bg=BG, fg=MUTED, justify="left",
                  font=("微软雅黑", 8)).pack(anchor="w", padx=24, pady=(6, 0))
         auto_var = tk.BooleanVar(value=bool(uc.get("auto_check")))

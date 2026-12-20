@@ -340,7 +340,9 @@ def test_guard_health_helpers():
         check("guard_cfg 默认开启", sr.guard_cfg()["enabled"] is True)
         sr.RULES.pop("update", None)
         uc = sr.update_cfg()
-        check("update_cfg 默认关闭自动检查", uc["auto_check"] is False and uc["manifest"] == "")
+        check("update_cfg 默认不自动检查", uc["auto_check"] is False)
+        check("update_cfg 默认指向官方清单", uc["manifest"] == sr.UPDATE_MANIFEST and uc["manifest"].startswith("https://"))
+        check("官方清单地址是 update.json", sr.UPDATE_MANIFEST.endswith("/main/update.json"))
 
         class _FakeEng:
             def resolve(self, h):

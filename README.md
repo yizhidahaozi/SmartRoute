@@ -6,7 +6,7 @@
 ![python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![deps](https://img.shields.io/badge/dependencies-standard%20library%20only-success)
-![tests](https://img.shields.io/badge/tests-91%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-93%20passed-brightgreen)
 ![lang](https://img.shields.io/badge/UI-中文%20%2F%20English-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -64,7 +64,7 @@
 | --- | --- | --- |
 | **一键体检** | 总览页「一键体检」 | 并发检查 9 项：分流引擎端口、系统代理接管、PAC 服务、SOCKS5 入口、当前出口、代理通道、国内直连、出口 IP 对比（直连 vs 代理）、DNS 解析。每项给绿灯 / 黄灯 / 红灯和说明，5 秒左右出结果，可点「重新体检」 |
 | **系统代理守护** | 总览页开关（默认开） | 后台每 6 秒核对系统代理是否仍指向本程序；被其它软件改掉会自动改回来并写日志。你主动点「恢复系统代理」或退出程序后不会抢回 |
-| **检查更新（选择式）** | 总览页「⟳ 检查更新」 | **只检查、提示，永远不强制**。有新版本时显示版本号与更新说明，你可以自己决定「下载新版本 / 打开下载页 / 复制下载链接」。清单是一个 JSON 地址，见下方说明；不填地址则功能休眠。勾选「启动时自动检查」也只是后台查一下并在日志提示，不会静默下载安装 |
+| **检查更新（选择式）** | 总览页「⟳ 检查更新」 | **只检查、提示，永远不强制**。默认已指向官方清单（仓库里的 `update.json`），无需配置；有新版本时显示版本号与更新说明，你可以自己决定「下载新版本 / 打开下载页 / 复制下载链接」。清单地址可改成自己的，清空则停用。勾选「启动时自动检查」也只是后台查一下并在日志提示，不会静默下载安装 |
 | **下载加速（智能选路）** | 更新弹窗内下载时 | 自动按当前网络选线路：海外地址（GitHub 等）优先走本机代理引擎，国内地址优先直连；某条路失败会自动换另一条。支持 Range 的服务器自动开多线程分段下载（最多 4 路），进度实时显示百分比、已下载大小和速度；下完自动算 SHA256 与清单比对（清单里写了 `sha256` 时）。文件存到 `更新\` 文件夹，可一键打开所在目录 |
 | **安全 DNS（DoH）** | 上游页开关（默认关） | 打开后域名改为通过代理用 DNS-over-HTTPS（RFC 8484，默认 `https://1.1.1.1/dns-query`）解析，避免本地 DNS 查询泄漏；DoH 失败会自动回退系统解析，不会断网。切换后建议点「一键体检」确认 DNS 项 |
 | **上游账号密码** | 上游页「上游账号 / 密码」 | 上游代理需要认证时填写，HTTP（Basic）和 SOCKS5（RFC 1929 用户名密码）都支持，回车或失焦自动保存 |
@@ -73,20 +73,28 @@
 
 ### 更新清单格式
 
-把下面这个 JSON 放到任意可访问的地址（如 GitHub Raw / Releases 页面），把地址填进更新弹窗并点「保存地址」：
+程序**默认已经填好官方更新清单**，不需要手动配置：
+
+```
+https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json
+```
+
+清单就是仓库根目录的 [`update.json`](update.json)，当前内容如下（指向最新 Release）：
 
 ```json
 {
-  "version": "2.3",
-  "url": "https://example.com/SmartRoute-2.3.zip",
-  "page": "https://example.com/releases",
-  "sha256": "可选的安装包 SHA256，留空则不校验",
+  "version": "2.2",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.2/SmartRoute-v2.2-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.2",
+  "sha256": "主程序 SHA256，下载后自动核对",
   "notes": "这一版改了什么"
 }
 ```
 
-- 只有 `version` 是必填的，且必须比当前版本号大才会提示更新。
-- `url` 是程序内「下载新版本」用的直链；`page` 是「打开下载页」按钮跳转的地址。
+- 只有 `version` 是必填的，且必须比当前版本号大才会提示更新；版本相同只提示「已是最新版本」。
+- `url` 是程序内「下载新版本」用的直链（会走智能加速下载）；`page` 是「打开下载页」按钮跳转的地址；`sha256` 填了就会在下载完成后核对。
+- 更新弹窗里的清单地址可以换成你自己的（比如自己的 fork 或自建清单），**清空就不检查更新**。
+- 发新版时的流程：GitHub 打 tag → 发 Release 并上传新 exe → 更新仓库里的 `update.json`（version / url / page / sha256 / notes）→ 老版本点「检查更新」就能看到提示。
 - 订阅拉取同样走智能选路：海外订阅优先经代理，国内订阅优先直连，失败自动换路重试。
 
 ## 内置节点（不用再装 v2rayN）
@@ -341,7 +349,7 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - **新增**：配置导出 / 导入（带校验与导入前自动备份）。
 - **新增**：中英文界面切换（总览页「English」开关，默认中文，选择持久化到 `rules.json` 的 `lang`）。
 - **优化**：上游页说明文字换行宽度适配 900 宽窗口；修复手动模式下上游协议字段误用模式值的问题。
-- **测试**：`tests.py` 扩充到 91 项，新增 DoH、更新清单、配置导入导出、上游认证握手、代理守护/体检辅助、语言切换、智能分段下载等用例。
+- **测试**：`tests.py` 扩充到 93 项，新增 DoH、更新清单、配置导入导出、上游认证握手、代理守护/体检辅助、语言切换、智能分段下载等用例。
 
 ### v2.1
 

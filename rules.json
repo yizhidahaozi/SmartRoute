@@ -491,7 +491,7 @@
     "enabled": true
   },
   "update": {
-    "manifest": "",
+    "manifest": "https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json",
     "auto_check": false,
     "last_check": 0,
     "latest": ""
