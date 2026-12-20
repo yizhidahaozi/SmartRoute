@@ -263,11 +263,14 @@ EN = {
     "正在检查…": "Checking…",
     "已是最新版本（v%s）": "You're up to date (v%s)",
     "发现新版本 v%s（当前 v%s）。是否升级由你决定。": "New version v%s available (current v%s). Upgrading is your choice.",
-    "更新说明：\n": "What's new://n",
+    "更新说明：\n": "What's new:\n",
     "下载后替换 SmartRoute.exe 即可，旧配置会保留。": "Replace SmartRoute.exe after download; your config is kept.",
     "保存地址": "Save URL",
     "更新清单地址已保存": "Manifest URL saved",
     "立即检查": "Check Now",
+    "点「立即检查」联网核对最新版本。": "Click “Check Now” to check for the latest version online.",
+    "上次检查发现新版本 v%s（当前 v%s）。点「立即检查」获取下载链接与更新说明。":
+        "Last check found v%s available (current v%s). Click “Check Now” for the download link and notes.",
     "打开下载页": "Open Download Page",
     "复制下载链接": "Copy Link",
     "已复制下载链接": "Download link copied",
@@ -1571,7 +1574,24 @@ def update_cfg():
     u.setdefault("auto_check", False)
     u.setdefault("last_check", 0)
     u.setdefault("latest", "")
+    u.setdefault("latest_info", {})
     return u
+
+
+def cached_new_update():
+    """上次检查已记录到的新版本（纯本地判断，不联网）。返回 (version, info)，没有则 ("", {})"""
+    uc = update_cfg()
+    info = uc.get("latest_info")
+    ver = str(uc.get("latest") or "")
+    if isinstance(info, dict) and info.get("version"):
+        ver = str(info.get("version"))
+    try:
+        is_new = bool(ver) and _ver_tuple(ver) > _ver_tuple(APP_VERSION)
+    except Exception:
+        is_new = False
+    if not is_new:
+        return "", {}
+    return ver, (info if isinstance(info, dict) and str(info.get("version") or "") == ver else {})
 
 
 # ============================================================
@@ -5234,20 +5254,6 @@ def build_gui(config):
                  font=("微软雅黑", 13, "bold")).pack(anchor="w", padx=24, pady=(18, 2))
         tk.Label(dlg, text=L("当前版本 v%s。只检查、提示，升不升级由你决定，不会强制也不会自动安装。") % APP_VERSION,
                  bg=BG, fg=MUTED, font=("微软雅黑", 9)).pack(anchor="w", padx=24, pady=(0, 12))
-        url_var = tk.StringVar(value=str(uc.get("manifest") or ""))
-        row = tk.Frame(dlg, bg=BG)
-        row.pack(fill="x", padx=24)
-        tk.Label(row, text=L("更新清单地址："), bg=BG, fg=FG,
-                 font=("微软雅黑", 9)).pack(side="left")
-        ent = tk.Entry(row, textvariable=url_var, width=54, bg="#0d1a2c", fg=FG,
-                       insertbackground=FG, relief="flat", font=("Consolas", 9),
-                       highlightthickness=1, highlightbackground="#2b3d5c", highlightcolor=ACCENT)
-        ent.pack(side="left", padx=(4, 0), ipady=4)
-        tk.Label(dlg,
-                 text=L('清单就是一个 JSON 文件：{"version":"2.3","url":"下载地址","page":"发布页","sha256":"可选","notes":"更新说明"}\n'
-                        '默认已填官方清单（GitHub 上的 update.json）；也可换成自己的地址，清空就不检查。'),
-                 bg=BG, fg=MUTED, justify="left",
-                 font=("微软雅黑", 8)).pack(anchor="w", padx=24, pady=(6, 0))
         auto_var = tk.BooleanVar(value=bool(uc.get("auto_check")))
 
         def on_auto():
@@ -5258,11 +5264,11 @@ def build_gui(config):
 
         ToggleSwitch(dlg, "启动时自动检查（仅提示，不安装）", auto_var, command=on_auto,
                      parent_bg=BG, width=42, height=22,
-                     font=("微软雅黑", 9)).pack(anchor="w", padx=24, pady=(10, 0))
-        result_var = tk.StringVar(value="")
-        result_lbl = tk.Label(dlg, textvariable=result_var, bg=BG, fg=FG, justify="left",
+                     font=("微软雅黑", 9)).pack(anchor="w", padx=24, pady=(0, 0))
+        result_var = tk.StringVar(value=L("点「立即检查」联网核对最新版本。"))
+        result_lbl = tk.Label(dlg, textvariable=result_var, bg=BG, fg=MUTED, justify="left",
                               wraplength=640, font=("微软雅黑", 9))
-        result_lbl.pack(anchor="w", padx=24, pady=(12, 0))
+        result_lbl.pack(anchor="w", padx=24, pady=(14, 0))
         links = tk.Frame(dlg, bg=BG)
         links.pack(fill="x", padx=24)
         UQUEUE = queue.Queue()
@@ -5281,21 +5287,24 @@ def build_gui(config):
             for w in links.winfo_children():
                 w.destroy()
 
-        def show_result(has_new, m, err):
+        def show_result(has_new, m, err, record=True):
             if not dlg.winfo_exists():
                 return
             if err:
                 result_lbl.configure(fg=AMBER if ("还没配置" in err or "manifest" in err) else RED)
                 result_var.set(err)
                 return
-            uc2 = update_cfg()
-            uc2["last_check"] = int(time.time())
-            uc2["latest"] = m["version"]
-            save_rules_quiet()
+            if record:
+                uc2 = update_cfg()
+                uc2["last_check"] = int(time.time())
+                uc2["latest"] = m["version"]
+                uc2["latest_info"] = {k: m.get(k, "") for k in ("version", "url", "page", "sha256", "notes")} if has_new else {}
+                save_rules_quiet()
             if not has_new:
                 result_lbl.configure(fg=GREEN)
                 result_var.set(L("已是最新版本（v%s）") % APP_VERSION)
-                log("检查更新：已是最新版本（v%s）" % APP_VERSION, "自动")
+                if record:
+                    log("检查更新：已是最新版本（v%s）" % APP_VERSION, "自动")
                 return
             result_lbl.configure(fg=AMBER)
             txt = L("发现新版本 v%s（当前 v%s）。是否升级由你决定。") % (m["version"], APP_VERSION)
@@ -5305,7 +5314,8 @@ def build_gui(config):
                 txt += "\n\nSHA256：" + m["sha256"]
             txt += "\n" + L("下载后替换 SmartRoute.exe 即可，旧配置会保留。")
             result_var.set(txt)
-            log("检查更新：发现新版本 v%s（当前 v%s），未自动安装" % (m["version"], APP_VERSION), "自动")
+            if record:
+                log("检查更新：发现新版本 v%s（当前 v%s），未自动安装" % (m["version"], APP_VERSION), "自动")
             clear_links()
             if m.get("url") and not dl_state["busy"]:
                 btn(links, "下载新版本（智能加速）", kind="go",
@@ -5419,34 +5429,32 @@ def build_gui(config):
             dlg.after(120, poll_update)
 
         def do_check(*_a):
-            v = url_var.get().strip()
-            update_cfg()["manifest"] = v
-            save_rules_quiet()
             result_lbl.configure(fg=MUTED)
             result_var.set(L("正在检查…"))
             clear_links()
 
             def work():
                 try:
-                    has_new, m, err = check_update(v)
+                    has_new, m, err = check_update()
                     UQUEUE.put(("check", has_new, m, err))
                 except Exception as e:
                     UQUEUE.put(("check", False, None, L("检查出错：%s") % e))
             threading.Thread(target=work, daemon=True).start()
 
-        def save_url():
-            update_cfg()["manifest"] = url_var.get().strip()
-            save_rules_quiet()
-            result_lbl.configure(fg=GREEN)
-            result_var.set(L("更新清单地址已保存"))
-
         brow = tk.Frame(dlg, bg=BG)
         brow.pack(fill="x", padx=20, pady=(16, 18))
         btn(brow, "立即检查", kind="go", command=do_check).pack(side="right")
-        btn(brow, "保存地址", command=save_url).pack(side="right", padx=8)
-        btn(brow, "关闭", command=dlg.destroy).pack(side="right")
-        ent.bind("<Return>", do_check)
+        btn(brow, "关闭", command=dlg.destroy).pack(side="right", padx=8)
         dlg.bind("<Escape>", lambda e: dlg.destroy())
+        # 打开弹窗时不自动联网拉清单：上次检查已记录到新版的话，直接显示
+        _lv, _li = cached_new_update()
+        if _lv:
+            if any(_li.get(k) for k in ("url", "page", "notes")):
+                show_result(True, _li, "", record=False)
+            else:
+                result_lbl.configure(fg=AMBER)
+                result_var.set(L("上次检查发现新版本 v%s（当前 v%s）。点「立即检查」获取下载链接与更新说明。")
+                               % (_lv, APP_VERSION))
         _center(dlg)
         dlg.after(120, poll_update)
 
@@ -5930,6 +5938,8 @@ def build_gui(config):
                 uc["last_check"] = int(time.time())
                 if m:
                     uc["latest"] = m["version"]
+                    uc["latest_info"] = ({k: m.get(k, "") for k in ("version", "url", "page", "sha256", "notes")}
+                                         if has_new else {})
                 save_rules_quiet()
             except Exception:
                 pass
