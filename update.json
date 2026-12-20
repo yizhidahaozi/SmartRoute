@@ -2,6 +2,6 @@
   "version": "2.2",
   "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.2/SmartRoute-v2.2-win64.exe",
   "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.2",
-  "sha256": "c4803996c346344c7a29d273e87b71d565421d392c0ad0c6c4478b42677ae276",
+  "sha256": "406a4770ed0e602e20a9147082296bcb787805c042a71b2aea00d557e0c97426",
   "notes": "v2.2：一键体检、系统代理守护、选择式检查更新（打开弹窗不联网，直接显示已发现的新版）、智能加速下载、安全 DNS（DoH）、上游账号认证、配置导出/导入、中英文切换、左侧竖向导航栏。"
 }
