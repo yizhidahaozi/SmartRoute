@@ -1,0 +1,66 @@
+name: Build & Package
+
+# 打标签 v* 时：跑自测 → 打包 exe + 源码 zip → 传 Release 资产
+# 也可以在 Actions 页面手动运行：只打包，产物在本次运行的 Artifacts 里
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Self tests
+        run: python tests.py
+
+      - name: Build single-file EXE
+        run: python -m PyInstaller SmartRoute.spec --noconfirm --clean
+
+      - name: Package exe and source zip
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF_TYPE -ne 'tag') {
+            $ver = (Select-String -Path smartroute.py -Pattern 'APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $tag = "v$ver"
+          }
+          python package.py --tag $tag
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartRoute-${{ env.TAG }}
+          path: |
+            dist/SmartRoute-${{ env.TAG }}-win64.exe
+            SmartRoute-${{ env.TAG }}-source.zip
+            build-sha256.txt
+
+      - name: Attach to GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$env:TAG" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:TAG" --title "SmartRoute $env:TAG" --generate-notes
+          }
+          gh release upload "$env:TAG" "dist/SmartRoute-$env:TAG-win64.exe" "SmartRoute-$env:TAG-source.zip" --clobber

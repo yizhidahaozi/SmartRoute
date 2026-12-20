@@ -338,6 +338,7 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - 请通过官方发布渠道下载节点内核 `xray.exe`，本项目不附带该内核。
 - 本项目采用 **MIT License** 开源，详见仓库根目录的 [`LICENSE`](LICENSE) 文件：可以自由使用、修改、分发（包括商用），保留版权声明与许可声明即可，软件按“现状”提供、不附带任何担保。
 - 仓库里直接放的是源码和资源，没有提交打包好的 `SmartRoute.exe` 和源码压缩包：想自己打包可运行 `build.bat`（需要 Python 3.10+ 和 PyInstaller），想要现成可执行文件可看 Releases 或自己构建。
+- 自动打包：仓库带 GitHub Actions 工作流（`.github/workflows/build.yml`），推送 `v*` 标签时自动跑 `tests.py` → PyInstaller 打包 → 用 `package.py` 生成 `SmartRoute-<标签>-win64.exe` 与 `SmartRoute-<标签>-source.zip` → 自动上传到对应 Release；也可以在 Actions 页面手动运行（只打包，产物在 Artifacts 里）。本机等价命令：`python tests.py` → `python -m PyInstaller SmartRoute.spec --noconfirm --clean` → `python package.py --tag v2.3`。
 
 ## 版本记录
 
