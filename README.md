@@ -9,6 +9,8 @@
 ![tests](https://img.shields.io/badge/tests-91%20passed-brightgreen)
 ![lang](https://img.shields.io/badge/UI-中文%20%2F%20English-lightgrey)
 
+> 仓库地址：<https://github.com/yizhidahaozi/SmartRoute> · 问题反馈：[Issues](https://github.com/yizhidahaozi/SmartRoute/issues)
+
 ## 打开方式
 
 双击本目录的 **`SmartRoute.exe`**（或桌面「智能路由」图标）。
@@ -322,7 +324,7 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - 本项目仅供学习、研究与个人网络管理使用，请遵守你所在地区的法律法规以及你使用的网络服务条款。
 - 请通过官方发布渠道下载节点内核 `xray.exe`，本项目不附带该内核。
 - 仓库里目前没有附加 `LICENSE` 文件，默认保留所有权利；如果你希望用 MIT 等许可证分发，欢迎在仓库里补一个 `LICENSE`。
-- 图标 `smartroute.ico`、打包好的源码 zip 与可执行文件未直接提交到仓库（GitHub 网页版只收纯文本文件），可在 Releases 或部署目录获取；源码目录里没有图标不影响阅读和运行 `python smartroute.py`。
+- 仓库里直接放的是源码和资源，没有提交打包好的 `SmartRoute.exe` 和源码压缩包：想自己打包可运行 `build.bat`（需要 Python 3.10+ 和 PyInstaller），想要现成可执行文件可看 Releases 或自己构建。
 
 ## 版本记录
 
