@@ -14,6 +14,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# 英文系统 / CI 控制台默认 cp1252 时，打印中文用例名会 UnicodeEncodeError，先统一成 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import smartroute as sr
 
 PASS, FAIL = [], []

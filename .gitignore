@@ -13,3 +13,8 @@ dist/
 备份/
 更新/
 *.log
+
+# 打包输出（package.py 生成）
+build-sha256.txt
+SmartRoute-*-source.zip
+SmartRoute-v*-win64.exe
