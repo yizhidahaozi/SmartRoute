@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
-APP_VERSION = "2.2"
+APP_VERSION = "2.3"
 # 在线更新清单（只检查、只提示；跟着仓库 main 分支的 update.json 走，发新版时改它即可）
 UPDATE_MANIFEST = "https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json"
 

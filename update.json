@@ -1,7 +1,7 @@
 {
-  "version": "2.2",
-  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.2/SmartRoute-v2.2-win64.exe",
-  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.2",
-  "sha256": "6d6172ed151261731a94a6f8376e6cc98283e3df2991d0a2bb4cd760f8d31c4a",
-  "notes": "v2.2：一键体检、系统代理守护、选择式检查更新（打开弹窗不联网，直接显示已发现的新版）、智能加速下载、安全 DNS（DoH）、上游账号认证、配置导出/导入、中英文切换、左侧竖向导航栏。"
+  "version": "2.3",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.3/SmartRoute-v2.3-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.3",
+  "sha256": "010924a8eef729461f3014a371c53fe35bfb014c173978759524f56025637aa9",
+  "notes": "v2.3：总览页第二排按钮改为全部靠左（导出配置/导入配置/恢复出厂设置/退出程序）；点「立即检查」发现新版本后自动开始智能加速下载（只下载到 更新\\，不会自动安装）；已是最新版本时只提示、不显示下载按钮；拉取更新清单/订阅加固——curl 忽略本机代理环境、直连强制 --noproxy、新增经本机引擎的内置请求兜底并自动换路重试，报错时清掉残留按钮。"
 }

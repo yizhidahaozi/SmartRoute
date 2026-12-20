@@ -2,7 +2,7 @@
 
 **核心：智能 / 自动 / 科技。** 一个 EXE、一个窗口，双击即用。
 
-![version](https://img.shields.io/badge/version-v2.2-blue)
+![version](https://img.shields.io/badge/version-v2.3-blue)
 ![python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![deps](https://img.shields.io/badge/dependencies-standard%20library%20only-success)
@@ -60,7 +60,7 @@
 
 > 按钮全部是自绘立体按钮：凸起时有亮边和投影，按下时整块变暗、边缘光暗反转并下沉，一眼就能看出点没点动。
 
-## v2.2 新增功能
+## 主要功能（v2.2 起）
 
 | 功能 | 在哪 | 说明 |
 | --- | --- | --- |
@@ -86,9 +86,9 @@ https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json
 
 ```json
 {
-  "version": "2.2",
-  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.2/SmartRoute-v2.2-win64.exe",
-  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.2",
+  "version": "2.3",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.3/SmartRoute-v2.3-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.3",
   "sha256": "主程序 SHA256，下载后自动核对",
   "notes": "这一版改了什么"
 }
@@ -340,6 +340,14 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - 仓库里直接放的是源码和资源，没有提交打包好的 `SmartRoute.exe` 和源码压缩包：想自己打包可运行 `build.bat`（需要 Python 3.10+ 和 PyInstaller），想要现成可执行文件可看 Releases 或自己构建。
 
 ## 版本记录
+
+### v2.3
+
+- **优化**：总览页第二排按钮改为全部靠左排列（导出配置 / 导入配置 / 恢复出厂设置 / 退出程序），不再把红色危险按钮和退出按钮并排放在右侧，看着更整齐、也不容易误点。
+- **新增**：点「立即检查」查到新版本后会**自动开始智能加速下载**（只下载到 `更新\`，仍不会自动安装或替换）；打开更新弹窗时不联网，有缓存的版本信息才显示按钮。
+- **优化**：已是最新版本时只提示「已是最新版本」，不再显示下载按钮。
+- **加固**：拉取更新清单 / 订阅更稳——`curl` 忽略本机 curlrc 并剔除环境代理变量，直连强制 `--noproxy "*"`，新增“经本机分流引擎的内置请求”兜底，按分流规则自动换路重试；报错时清掉残留的旧按钮。
+- **其他**：中英文词条同步补齐，`tests.py` 98 项保持全过。
 
 ### v2.2
 
