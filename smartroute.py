@@ -269,7 +269,7 @@ EN = {
     "更新清单地址已保存": "Manifest URL saved",
     "立即检查": "Check Now",
     "功能导航": "Navigation",
-    "点「立即检查」联网核对最新版本。": "Click “Check Now” to check for the latest version online.",
+    "点「立即检查」联网核对最新版本（发现新版会自动开始下载，仍不会自动安装）。": "Click “Check Now” to check online (a new version downloads automatically, but is never installed without you).",
     "上次检查发现新版本 v%s（当前 v%s）。点「立即检查」获取下载链接与更新说明。":
         "Last check found v%s available (current v%s). Click “Check Now” for the download link and notes.",
     "打开下载页": "Open Download Page",
@@ -1943,9 +1943,12 @@ def _curl_fetch(url, timeout=25, proxy=None):
     exe = shutil.which("curl")
     if not exe:
         raise RuntimeError("找不到 curl")
-    args = [exe, "-sS", "-L", "--max-time", str(timeout), "-A", SUB_UA]
+    args = [exe, "-q", "-sS", "-L", "--max-time", str(timeout), "-A", SUB_UA]
     if proxy:
-        args += ["-x", proxy]
+        args += ["-x", proxy, "--noproxy", ""]
+    else:
+        # 双保险：就算环境里还残留代理变量，直连这条也不许 curl 去读
+        args += ["--noproxy", "*"]
     args.append(url)
     p = subprocess.run(
         args, capture_output=True, timeout=timeout + 8,
@@ -1973,11 +1976,22 @@ def fetch_subscription(url, timeout=25):
             raw = r.read()
         return raw.decode("utf-8-sig", "ignore")
 
+    def urllib_via():
+        px = "http://127.0.0.1:%d" % PROXY_PORT
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": px, "https": px}))
+        req = urllib.request.Request(url, headers={"User-Agent": SUB_UA, "Accept": "*/*"})
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read()
+        return raw.decode("utf-8-sig", "ignore")
+
     px = "http://127.0.0.1:%d" % PROXY_PORT
     via = ("经分流引擎", lambda: _curl_fetch(url, timeout, proxy=px))
+    via_py = ("经分流引擎(内置)", urllib_via)
     direct = ("直连", urllib_direct)
     curl = ("curl", lambda: _curl_fetch(url, timeout))
-    steps = [via, direct, curl] if _route_for_url(url) == "proxy" else [direct, curl, via]
+    steps = ([via, via_py, direct, curl] if _route_for_url(url) == "proxy"
+             else [direct, curl, via, via_py])
     errors = []
     for name, fn in steps:
         try:
@@ -5330,7 +5344,7 @@ def build_gui(config):
         ToggleSwitch(dlg, "启动时自动检查（仅提示，不安装）", auto_var, command=on_auto,
                      parent_bg=BG, width=42, height=22,
                      font=("微软雅黑", 9)).pack(anchor="w", padx=24, pady=(0, 0))
-        result_var = tk.StringVar(value=L("点「立即检查」联网核对最新版本。"))
+        result_var = tk.StringVar(value=L("点「立即检查」联网核对最新版本（发现新版会自动开始下载，仍不会自动安装）。"))
         result_lbl = tk.Label(dlg, textvariable=result_var, bg=BG, fg=MUTED, justify="left",
                               wraplength=640, font=("微软雅黑", 9))
         result_lbl.pack(anchor="w", padx=24, pady=(14, 0))
@@ -5370,6 +5384,7 @@ def build_gui(config):
             if not dlg.winfo_exists():
                 return
             if err:
+                clear_links()
                 result_lbl.configure(fg=AMBER if ("还没配置" in err or "manifest" in err) else RED)
                 result_var.set(err)
                 return
@@ -5399,8 +5414,12 @@ def build_gui(config):
             txt += "\n" + L("下载后替换 SmartRoute.exe 即可，旧配置会保留。")
             result_var.set(txt)
             if record:
-                log("检查更新：发现新版本 v%s（当前 v%s），未自动安装" % (m["version"], APP_VERSION), "自动")
+                log("检查更新：发现新版本 v%s（当前 v%s），自动开始下载（仍需你决定何时替换）"
+                    % (m["version"], APP_VERSION), "自动")
             show_links(m, "下载新版本（智能加速）")
+            # 点「立即检查」发现新版就直接自动下载（只下载不安装）；打开弹窗时的缓存展示仍手动点
+            if record and m.get("url") and not dl_state["busy"]:
+                do_download(m)
 
         def show_dl_done(res, m):
             dl_state["busy"] = False
