@@ -276,9 +276,6 @@ EN = {
     "复制下载链接": "Copy Link",
     "已复制下载链接": "Download link copied",
     "下载新版本（智能加速）": "Download Update (smart speed-up)",
-    "下载 v%s 安装包（智能加速）": "Download v%s Installer (smart speed-up)",
-    "需要重装或换机时，也可以直接下载 v%s 安装包（同样走智能加速）。":
-        "To reinstall or switch PCs, you can also download the v%s installer (same smart speed-up).",
     # —— 下载加速 / 导入导出提示 ——
     "正在下载 v%s：%d%%（%s / %s）· %s · %s": "Downloading v%s: %d%% (%s / %s) · %s · %s",
     "经代理": "via proxy",
@@ -5395,15 +5392,12 @@ def build_gui(config):
                 uc2["latest_info"] = {k: m.get(k, "") for k in ("version", "url", "page", "sha256", "notes")} if has_new else {}
                 save_rules_quiet()
             if not has_new:
+                # 已是最新版本：只给一句提示，不显示下载/打开页/复制链接按钮
+                clear_links()
                 result_lbl.configure(fg=GREEN)
-                txt = L("已是最新版本（v%s）") % APP_VERSION
-                if record and m and m.get("url"):
-                    txt += "\n" + L("需要重装或换机时，也可以直接下载 v%s 安装包（同样走智能加速）。") % m["version"]
-                result_var.set(txt)
+                result_var.set(L("已是最新版本（v%s）") % APP_VERSION)
                 if record:
                     log("检查更新：已是最新版本（v%s）" % APP_VERSION, "自动")
-                if record and m and m.get("url"):
-                    show_links(m, "下载 v%s 安装包（智能加速）" % m["version"])
                 return
             result_lbl.configure(fg=AMBER)
             txt = L("发现新版本 v%s（当前 v%s）。是否升级由你决定。") % (m["version"], APP_VERSION)
