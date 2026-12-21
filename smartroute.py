@@ -113,6 +113,8 @@ EN = {
     "粘贴": "Paste",
     "解析": "Parse",
     "订阅节点": "Sub Nodes",
+    "⬇ 更新订阅": "⬇ Update Sub",
+    "✓ 自动用最快的": "✓ Auto use fastest",
     "② 也可\n手动填": "② or fill\nmanually",
     "协议": "Protocol",
     "服务器地址": "Server",
@@ -1628,6 +1630,7 @@ def core_cfg():
     c.setdefault("sub_url", "")
     c.setdefault("history", [])       # 用过的订阅 / 节点链接，可手动挑回来
     c.setdefault("pool", [])          # 订阅节点池（自动换节点用）
+    c.setdefault("pool_url", "")      # 节点池对应的订阅地址（本地缓存归属）
     c.setdefault("pool_idx", 0)
     c.setdefault("auto_switch", True)  # 节点不通自动换下一个
     c.setdefault("auto_refresh", False)  # 定时重新拉订阅
@@ -2359,6 +2362,11 @@ def refresh_subscription(quiet=False):
         log("订阅这次没解析出节点（机场可能改格式了）", "警告")
         return 0
     n = pool_set(nodes, keep_current=_current_key())
+    c["pool_url"] = url
+    try:
+        save_rules_quiet()
+    except Exception:
+        pass
     hist_push("sub", url, _sub_name(url), n)
     log("订阅已刷新：%d 个节点，当前节点排在池子第 %d 位（自动换节点会从它往后试）"
         % (n, int(c.get("pool_idx") or 0) + 1), "自动")
@@ -5055,7 +5063,8 @@ def build_gui(config):
         threading.Thread(target=lambda: _enable_thread(node), daemon=True).start()
 
     def on_pick_sub():
-        """直接打开「选择订阅节点」页：用输入框 / 上次记住的订阅地址，省去先点「解析」"""
+        """打开「选择订阅节点」页：优先用本地缓存的节点池（秒开，不联网）；
+        缓存为空或换了新订阅地址时才联网拉取。页内「⬇ 更新订阅」可随时拉最新。"""
         raw = link_var.get().strip()
         c = core_cfg()
         saved = str(c.get("sub_url") or "").strip()
@@ -5071,7 +5080,15 @@ def build_gui(config):
             return
         if raw != url:
             link_var.set(url)
-        log("打开订阅节点列表：%s" % _sub_name(url), "自动")
+        pool = pool_nodes()
+        cache_url = str(c.get("pool_url") or c.get("sub_url") or "").strip()
+        if pool and (not cache_url or cache_url == url):
+            ts = int(c.get("last_fetch") or 0)
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "未知时间"
+            log("用本地缓存的订阅节点打开列表：%d 个（上次更新 %s）" % (len(pool), when), "自动")
+            _sub_pick_show(url, pool, note="本地缓存 · 上次更新 %s" % when)
+            return
+        log("本地还没有这份订阅的缓存，拉取订阅：%s" % _sub_name(url), "自动")
         on_subscribe(url)
 
     def on_subscribe(url):
@@ -5111,6 +5128,7 @@ def build_gui(config):
         c["sub_url"] = url        # 订阅地址也留着（定时刷新 / 自动换节点用）
         # 整份订阅的节点都存进池子：以后节点挂了能自动换，也能随时从历史里挑
         pool_set(nodes, keep_current=(node.get("host"), int(node.get("port") or 0)))
+        c["pool_url"] = url
         hist_push("sub", url, _sub_name(url), len(nodes))
         save_rules()
         node_info_var.set(node_summary(node))
@@ -5131,8 +5149,14 @@ def build_gui(config):
             else:
                 _sub_fail("订阅里没解析出节点，内容可能不是分享链接格式")
             return
-        log("订阅里解析出 %d 个节点" % len(nodes), "自动")
-        _sub_pick_show(url, nodes)
+        log("订阅里解析出 %d 个节点，已存到本地节点池" % len(nodes), "自动")
+        pool_set(nodes, keep_current=_current_key())
+        try:
+            core_cfg()["pool_url"] = url
+            save_rules_quiet()
+        except Exception:
+            pass
+        _sub_pick_show(url, nodes, note="刚从订阅拉取，已存到本地")
 
     def _enable_thread(node):
         ok = start_core(node)
@@ -5447,8 +5471,11 @@ def build_gui(config):
         foot.grid(row=4, column=0, sticky="ew", pady=(0, 4))
         btn(foot, "⟳ 重新测速", command=lambda: _sub_pick_start()).pack(side="left")
         btn(foot, "⚡ 自动选最快", command=lambda: _sub_pick_auto()).pack(side="left", padx=8)
+        btn(foot, "⬇ 更新订阅", command=lambda: _sub_pick_refresh()).pack(side="left")
         btn(foot, "用这个", kind="go", command=lambda: _sub_pick_take()).pack(side="right")
-        btn(foot, "取消", command=lambda: _sub_pick_cancel()).pack(side="right", padx=8)
+        btn(foot, "✓ 自动用最快的", kind="go", command=lambda: _sub_pick_auto_take()).pack(side="right", padx=8)
+        btn(foot, "取消", command=lambda: _sub_pick_cancel()).pack(side="right")
+        SP["foot"] = foot
 
     def _sub_pick_hide():
         frame = SP.get("frame")
@@ -5460,6 +5487,7 @@ def build_gui(config):
         SP["closed"] = True
         SP["gen"] += 1
         SP["q"] = None
+        SP["auto_take"] = False
         aft = SP.get("after")
         if aft is not None:
             try:
@@ -5504,6 +5532,7 @@ def build_gui(config):
         SP["done"] = False
         SP["best"] = None
         SP["manual"] = False
+        SP["auto_take"] = False
         sel = tree.selection()
         if sel:
             tree.selection_remove(sel)
@@ -5539,9 +5568,10 @@ def build_gui(config):
         usable = [(i, r[1]) for i, r in enumerate(res)
                   if r and r[0] and r[1] is not None]
         if not usable:
+            SP["auto_take"] = False
             SP["stat_lbl"].configure(fg=RED)
             SP["stat_var"].set("测速完成：%d 个节点都没测通（可能节点都失效或当前网络受限）。"
-                               "可以点「重新测速」再试，或换一条订阅。" % len(nodes))
+                               "可以点「⬇ 更新订阅」拉最新列表，或点「⟳ 重新测速」再试。" % len(nodes))
             return
         usable.sort(key=lambda x: x[1])
         bi, bms = usable[0]
@@ -5549,6 +5579,13 @@ def build_gui(config):
         rb = res[bi]
         _sub_pick_paint(bi, rb[0], rb[1], rb[2], rb[3], best=True)
         tree = SP["tree"]
+        if SP.get("auto_take"):
+            SP["auto_take"] = False
+            SP["manual"] = False
+            tree.selection_set(str(bi))
+            tree.see(str(bi))
+            _sub_pick_take()
+            return
         if not SP["manual"]:
             tree.selection_set(str(bi))
             tree.see(str(bi))
@@ -5613,6 +5650,67 @@ def build_gui(config):
             SP["stat_lbl"].configure(fg=AMBER)
             SP["stat_var"].set("还在测速…测完会自动选中可用的最快节点")
 
+    def _sub_pick_auto_take():
+        """自动用最快的可用节点：测完直接选中并确认（不用再点「用这个」）"""
+        if SP.get("done"):
+            bi = SP.get("best")
+            if bi is None:
+                SP["stat_lbl"].configure(fg=RED)
+                SP["stat_var"].set("这次没有可用的节点：可以点「⬇ 更新订阅」拉最新列表，或「⟳ 重新测速」再试")
+                return
+            SP["auto_take"] = False
+            SP["manual"] = False
+            tree = SP.get("tree")
+            if tree is not None and tree.exists(str(bi)):
+                tree.selection_set(str(bi))
+                tree.see(str(bi))
+            _sub_pick_take()
+            return
+        SP["auto_take"] = True
+        SP["stat_lbl"].configure(fg=AMBER)
+        SP["stat_var"].set("好，测速完成后会自动用最快且可用的节点，稍等…")
+
+    def _sub_pick_refresh():
+        """在选节点页里点「更新订阅」：联网重新拉一份订阅，存到本地节点池后刷新列表"""
+        url = SP.get("url") or ""
+        if not is_sub_url(url):
+            return
+        SP["stat_lbl"].configure(fg=AMBER)
+        SP["stat_var"].set("正在拉取最新订阅…")
+        log("正在拉取最新订阅：%s" % _sub_name(url), "自动")
+
+        def work():
+            try:
+                text = fetch_subscription(url)
+                nodes = parse_subscription(text)
+            except Exception as e:
+                root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：%s" % e))
+                return
+            if not nodes:
+                root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：订阅里没解析出节点"))
+                return
+
+            def done():
+                pool_set(nodes, keep_current=_current_key())
+                hist_push("sub", url, _sub_name(url), len(nodes))
+                log("订阅已更新：%d 个节点（已存到本地节点池）" % len(nodes), "自动")
+                if SP.get("closed"):
+                    set_msg("订阅已更新：%d 个节点（已存到本地）" % len(nodes), True)
+                    return
+                _sub_pick_show(url, nodes, note="刚更新")
+
+            root.after(0, done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sub_pick_refresh_fail(msg):
+        log(msg, "错误")
+        if SP.get("closed"):
+            set_msg(msg, False)
+            return
+        SP["stat_lbl"].configure(fg=RED)
+        SP["stat_var"].set(msg)
+
     def _sub_pick_take():
         tree = SP.get("tree")
         sel = tree.selection() if tree is not None else ()
@@ -5634,7 +5732,7 @@ def build_gui(config):
             SP["manual"] = True
             _sub_pick_take()
 
-    def _sub_pick_show(url, nodes):
+    def _sub_pick_show(url, nodes, note=""):
         _sub_pick_build()
         SP["url"] = url
         SP["nodes"] = list(nodes)
@@ -5642,7 +5740,9 @@ def build_gui(config):
         SP["done"] = False
         SP["best"] = None
         SP["manual"] = False
-        SP["info"].set("订阅：%s  ·  共 %d 个节点" % (_sub_name(url), len(nodes)))
+        SP["auto_take"] = False
+        SP["info"].set("订阅：%s  ·  共 %d 个节点%s"
+                       % (_sub_name(url), len(nodes), ("  ·  " + note) if note else ""))
         tree = SP["tree"]
         tree.delete(*tree.get_children())
         for i in range(len(nodes)):
@@ -6497,6 +6597,24 @@ def build_gui(config):
     set_node_state()
     refresh_stats()
     drain_log()
+
+    # 启动时内核在后台线程里拉起，界面首帧可能还没等到它起来；
+    # 每秒对一下「内核是否真的在跑 / 启用开关」状态，变了就刷新灯和文案
+    _tick_seen = {"key": None}
+
+    def _core_state_tick():
+        try:
+            c = core_cfg()
+            key = (core_running(), bool(c.get("enabled")))
+            if key != _tick_seen["key"]:
+                _tick_seen["key"] = key
+                set_node_state()
+                refresh_up()
+        except Exception:
+            pass
+        root.after(1000, _core_state_tick)
+
+    root.after(800, _core_state_tick)
 
     def _auto_update_check():
         uc = update_cfg()
