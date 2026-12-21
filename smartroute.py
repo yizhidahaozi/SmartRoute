@@ -2819,43 +2819,18 @@ def _hidden_startup():
 def test_core(port=None, timeout=10):
     """通过多功能订阅拉一次真实网页，验证链路是不是真的能出去"""
     port = int(port or core_cfg().get("http_port") or CORE_HTTP_PORT)
-    try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=4)
-    except Exception as e:
-        return False, "连不上本地内核端口 %d：%s" % (port, e)
-    try:
-        s.settimeout(timeout)
-        s.sendall(b"CONNECT www.baidu.com:80 HTTP/1.1\r\nHost: www.baidu.com:80\r\n\r\n")
-        buf = b""
-        while b"\r\n\r\n" not in buf and len(buf) < 4096:
-            chunk = s.recv(1024)
-            if not chunk:
-                break
-            buf += chunk
-        if not (buf.startswith(b"HTTP/1.1 200") or buf.startswith(b"HTTP/1.0 200")):
-            first = buf.split(b"\r\n")[0].decode("latin-1", "ignore")
-            return False, "节点拒绝连接（%s）" % (first or "无响应")
-        # 隧道建立不代表节点真能用，必须拉到真实数据
-        s.sendall(b"GET / HTTP/1.1\r\nHost: www.baidu.com\r\n"
-                  b"User-Agent: SmartRoute\r\nConnection: close\r\n\r\n")
-        data = b""
-        while len(data) < 6000:
-            chunk = s.recv(2048)
-            if not chunk:
-                break
-            data += chunk
-        first = data.split(b"\r\n")[0].decode("latin-1", "ignore") if data else ""
-        if first.startswith("HTTP/"):
-            log("节点测试通过：能正常打开网页", "自动")
-            return True, "✓ 节点可用（%s）" % first
-        return False, "节点隧道通了但拿不到数据，节点可能已失效"
-    except Exception as e:
-        return False, "节点测试失败：%s" % e
-    finally:
+    ms, err = _probe_node_proxy(port, timeout=min(float(timeout), 6.0))
+    if ms is not None:
+        log("节点测试通过：能正常打开网页", "自动")
+        return True, "✓ 节点可用（真实连接 %d ms）" % ms
+    if err == "内核未就绪":
         try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=2)
             s.close()
-        except Exception:
-            pass
+        except Exception as e:
+            return False, "连不上本地内核端口 %d：%s" % (port, e)
+        return False, "节点测试失败：内核没响应"
+    return False, "节点测试失败：%s" % (err or "未知原因")
 
 
 # ------------------------------------------------------------
@@ -4423,9 +4398,16 @@ def build_gui(config):
     _pages = []
     _nav_rows = {}
     _cur_page = {"f": None}
+    PICK_CTL = {"hide": None, "owner": None}
 
     def _show_page(frame):
         _cur_page["f"] = frame
+        if (PICK_CTL.get("hide") and PICK_CTL.get("owner") is not None
+                and frame is not PICK_CTL["owner"]):
+            try:
+                PICK_CTL["hide"]()
+            except Exception:
+                pass
         for f, _t in _pages:
             if f is frame:
                 f.pack(fill="both", expand=True)
@@ -5093,19 +5075,8 @@ def build_gui(config):
         set_msg(msg, False)
         log(msg, "错误")
 
-    def _sub_ready(url, nodes, text):
-        if not nodes:
-            if "proxies:" in text or "outbounds:" in text:
-                _sub_fail("这个订阅返回的是 Clash / sing-box 配置，不是分享链接。"
-                          "把订阅链接的格式改成「通用 / v2rayN」再试")
-            else:
-                _sub_fail("订阅里没解析出节点，内容可能不是分享链接格式")
-            return
-        log("订阅里解析出 %d 个节点" % len(nodes), "自动")
-        i = choose_sub_node(nodes, url)
-        if i is None:
-            set_msg("已取消")
-            return
+    def _sub_apply_node(url, nodes, i):
+        """在节点选择页选定节点后：回到多功能订阅页，回填表单并保存"""
         node = nodes[i]
         fill_fields(node)
         # 输入框只显示订阅总地址：选中节点后不要把框里换成单节点链接，
@@ -5128,6 +5099,17 @@ def build_gui(config):
                    if core_running() else "点「启用多功能订阅」才会连上"), True)
         log("已解析订阅节点：%s（订阅共 %d 个节点，已存进节点池；输入框保留订阅地址，只解析未启用）"
             % (node_summary(node), len(nodes)), "自动")
+
+    def _sub_ready(url, nodes, text):
+        if not nodes:
+            if "proxies:" in text or "outbounds:" in text:
+                _sub_fail("这个订阅返回的是 Clash / sing-box 配置，不是分享链接。"
+                          "把订阅链接的格式改成「通用 / v2rayN」再试")
+            else:
+                _sub_fail("订阅里没解析出节点，内容可能不是分享链接格式")
+            return
+        log("订阅里解析出 %d 个节点" % len(nodes), "自动")
+        _sub_pick_show(url, nodes)
 
     def _enable_thread(node):
         ok = start_core(node)
@@ -5363,34 +5345,49 @@ def build_gui(config):
         root.wait_window(dlg)
         return picked["v"]
 
-    def choose_sub_node(nodes, url):
-        """订阅节点选择窗口：自动测真实连接延迟，测完自动选中可用最快的节点"""
-        dlg = tk.Toplevel(root)
-        dlg.title("选择订阅节点 · 真实延迟测速")
-        dlg.configure(bg=BG)
-        dlg.transient(root)
-        dlg.geometry("880x600")
-        dlg.minsize(800, 500)
-        dlg.columnconfigure(0, weight=1)
-        dlg.rowconfigure(2, weight=1)
+    # ---------- 订阅节点选择（内嵌页，不弹独立窗口） ----------
+    SP = {"built": False, "frame": None, "tree": None, "gen": 0, "url": "",
+          "nodes": [], "q": None, "results": [], "received": 0,
+          "done": False, "best": None, "manual": False, "closed": True,
+          "after": None, "info": None, "stat_var": None, "stat_lbl": None}
 
-        def remark_of(n):
-            return (n.get("remark") or "").strip() or ("%s:%s" % (n.get("host"), n.get("port")))
+    def _sub_pick_remark(n):
+        return (n.get("remark") or "").strip() or ("%s:%s" % (n.get("host"), n.get("port")))
 
-        head = tk.Frame(dlg, bg=BG)
-        head.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 4))
-        tk.Label(head, text="选择订阅节点", bg=BG, fg=ACCENT,
-                 font=("微软雅黑", 13, "bold")).pack(anchor="w")
-        tk.Label(head, text="订阅：%s  ·  共 %d 个节点" % (_sub_name(url), len(nodes)),
-                 bg=BG, fg=FG, font=("微软雅黑", 10)).pack(anchor="w", pady=(4, 0))
-        tk.Label(dlg,
+    def _sub_pick_row_vals(i, delay, status):
+        n = SP["nodes"][i]
+        return ("%02d" % (i + 1), _sub_pick_remark(n), str(n.get("proto") or "?").upper(),
+                str(n.get("host") or ""), str(n.get("port") or ""), delay, status)
+
+    def _sub_pick_build():
+        """第一次打开时创建内嵌的「选择订阅节点」页面（覆盖多功能订阅页，不弹窗）"""
+        if SP.get("built"):
+            return
+        SP["built"] = True
+        frame = tk.Frame(node_tab, bg=BG)
+        SP["frame"] = frame
+        inner = tk.Frame(frame, bg=BG)
+        inner.pack(fill="both", expand=True, padx=16, pady=10)
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(2, weight=1)
+
+        top = tk.Frame(inner, bg=BG)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        btn(top, "← 返回节点设置", command=lambda: _sub_pick_cancel()).pack(side="left")
+        tk.Label(top, text="选择订阅节点", bg=BG, fg=ACCENT,
+                 font=("微软雅黑", 13, "bold")).pack(side="left", padx=14)
+        SP["info"] = tk.StringVar(value="")
+        tk.Label(top, textvariable=SP["info"], bg=BG, fg=FG,
+                 font=("微软雅黑", 10)).pack(side="left")
+
+        tk.Label(inner,
                  text="打开后自动测试每个节点的真实连接延迟（经内核实际访问网页，不只是 ping 服务器），"
                       "测完会自动选中最快且可用的节点；也可以自己点一行，再按「用这个」或双击确认。",
                  bg=BG, fg=MUTED, font=("微软雅黑", 9), justify="left",
-                 wraplength=820).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+                 wraplength=820).grid(row=1, column=0, sticky="w", pady=(0, 8))
 
-        box = tk.Frame(dlg, bg=CARD, highlightthickness=1, highlightbackground="#2b3d5c")
-        box.grid(row=2, column=0, sticky="nsew", padx=20)
+        box = tk.Frame(inner, bg=CARD, highlightthickness=1, highlightbackground="#2b3d5c")
+        box.grid(row=2, column=0, sticky="nsew")
         box.rowconfigure(0, weight=1)
         box.columnconfigure(0, weight=1)
         cols = ("idx", "name", "proto", "server", "port", "delay", "status")
@@ -5409,193 +5406,235 @@ def build_gui(config):
         tree.tag_configure("best", foreground="#7ef0c0")
         tree.tag_configure("bad", foreground=RED)
         tree.tag_configure("testing", foreground=AMBER)
-
-        def row_vals(i, delay, status):
-            n = nodes[i]
-            return ("%02d" % (i + 1), remark_of(n), str(n.get("proto") or "?").upper(),
-                    str(n.get("host") or ""), str(n.get("port") or ""), delay, status)
-
-        for i in range(len(nodes)):
-            tree.insert("", "end", iid=str(i), values=row_vals(i, "…", "等待测速"),
-                        tags=("testing",))
+        tree.bind("<ButtonRelease-1>", lambda e: SP.__setitem__("manual", True))
+        tree.bind("<KeyRelease-Up>", lambda e: SP.__setitem__("manual", True))
+        tree.bind("<KeyRelease-Down>", lambda e: SP.__setitem__("manual", True))
+        tree.bind("<Double-Button-1>", lambda e: _sub_pick_dbl(e))
+        SP["tree"] = tree
 
         stat_var = tk.StringVar(value="准备测速…")
-        stat_lbl = tk.Label(dlg, textvariable=stat_var, bg=BG, fg=MUTED,
+        stat_lbl = tk.Label(inner, textvariable=stat_var, bg=BG, fg=MUTED,
                             font=("微软雅黑", 9), justify="left", anchor="w",
                             wraplength=820)
-        stat_lbl.grid(row=3, column=0, sticky="w", padx=20, pady=(10, 6))
+        stat_lbl.grid(row=3, column=0, sticky="w", pady=(10, 6))
+        SP["stat_var"] = stat_var
+        SP["stat_lbl"] = stat_lbl
 
-        foot = tk.Frame(dlg, bg=BG)
-        foot.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 16))
-        btn(foot, "⟳ 重新测速", command=lambda: start_tests()).pack(side="left")
-        btn(foot, "⚡ 自动选最快", command=lambda: auto_pick()).pack(side="left", padx=8)
-        btn(foot, "用这个", kind="go", command=lambda: take()).pack(side="right")
-        btn(foot, "取消", command=lambda: cancel()).pack(side="right", padx=8)
+        foot = tk.Frame(inner, bg=BG)
+        foot.grid(row=4, column=0, sticky="ew", pady=(0, 4))
+        btn(foot, "⟳ 重新测速", command=lambda: _sub_pick_start()).pack(side="left")
+        btn(foot, "⚡ 自动选最快", command=lambda: _sub_pick_auto()).pack(side="left", padx=8)
+        btn(foot, "用这个", kind="go", command=lambda: _sub_pick_take()).pack(side="right")
+        btn(foot, "取消", command=lambda: _sub_pick_cancel()).pack(side="right", padx=8)
 
-        q = queue.Queue()
-        picked = {"i": None}
-        closed = {"v": False}
-        st = {"gen": 0, "results": [None] * len(nodes), "received": 0,
-              "done": False, "best": None, "manual": False}
+    def _sub_pick_hide():
+        frame = SP.get("frame")
+        if frame is not None:
+            try:
+                frame.place_forget()
+            except Exception:
+                pass
+        SP["closed"] = True
+        SP["gen"] += 1
+        SP["q"] = None
+        aft = SP.get("after")
+        if aft is not None:
+            try:
+                root.after_cancel(aft)
+            except Exception:
+                pass
+            SP["after"] = None
 
-        def paint(i, ok, ms, msg, kind, best=False):
+    def _sub_pick_cancel():
+        _sub_pick_hide()
+        set_msg("已取消")
+
+    def _sub_pick_paint(i, ok, ms, msg, kind, best=False):
+        tree = SP.get("tree")
+        if tree is None or not tree.exists(str(i)):
+            return
+        iid = str(i)
+        vals = list(tree.item(iid, "values"))
+        if ok:
+            vals[5] = ("%d ms" % ms) if ms < 1000 else ("%.2f s" % (ms / 1000.0))
+            st = "可用" if kind == "real" else "可用（TCP）"
+            if best:
+                st += " · ★最快"
+            vals[6] = st
+            tree.item(iid, values=vals, tags=("best",) if best else ("ok",))
+        else:
+            vals[5] = "—"
+            vals[6] = (msg or "不可用")[:18]
+            tree.item(iid, values=vals, tags=("bad",))
+
+    def _sub_pick_start():
+        tree = SP.get("tree")
+        if tree is None or SP.get("closed"):
+            return
+        nodes = list(SP.get("nodes") or [])
+        if not nodes:
+            return
+        SP["gen"] += 1
+        gen = SP["gen"]
+        SP["results"] = [None] * len(nodes)
+        SP["received"] = 0
+        SP["done"] = False
+        SP["best"] = None
+        SP["manual"] = False
+        sel = tree.selection()
+        if sel:
+            tree.selection_remove(sel)
+        for i in range(len(nodes)):
             iid = str(i)
-            if not tree.exists(iid):
-                return
-            if ok:
-                delay = ("%d ms" % ms) if ms < 1000 else ("%.2f s" % (ms / 1000.0))
-                status = "可用" if kind == "real" else "可用（TCP）"
-                if best:
-                    status += " · ★最快"
-                tree.item(iid, values=row_vals(i, delay, status),
-                          tags=("best",) if best else ("ok",))
-            else:
-                tree.item(iid, values=row_vals(i, "—", (msg or "不可用")[:18]),
-                          tags=("bad",))
+            if tree.exists(iid):
+                tree.item(iid, values=_sub_pick_row_vals(i, "…", "测速中"), tags=("testing",))
+        SP["stat_lbl"].configure(fg=AMBER)
+        SP["stat_var"].set("正在自动测速：%d 个节点并发做真实连接测试（每个节点最多等几秒）…"
+                           % len(nodes))
+        q = queue.Queue()
+        SP["q"] = q
 
-        def start_tests():
-            if closed["v"] or not dlg.winfo_exists():
-                return
-            st["gen"] += 1
-            gen = st["gen"]
-            st["results"] = [None] * len(nodes)
-            st["received"] = 0
-            st["done"] = False
-            st["best"] = None
-            st["manual"] = False
-            sel = tree.selection()
-            if sel:
-                tree.selection_remove(sel)
-            for i in range(len(nodes)):
-                tree.item(str(i), values=row_vals(i, "…", "测速中"), tags=("testing",))
-            stat_lbl.configure(fg=AMBER)
-            stat_var.set("正在自动测速：%d 个节点并发做真实连接测试（每个节点最多等几秒）…"
-                         % len(nodes))
+        def on_res(i, ok, ms, msg, kind):
+            q.put((gen, i, ok, ms, msg, kind))
 
-            def on_res(i, ok, ms, msg, kind):
-                q.put((gen, i, ok, ms, msg, kind))
+        def runner():
+            try:
+                test_nodes_real_latency(nodes, timeout=5.0, workers=4, on_result=on_res)
+            finally:
+                q.put((gen, -1, False, None, "", "done"))
 
-            def runner():
-                try:
-                    test_nodes_real_latency(nodes, timeout=5.0, workers=4,
-                                            on_result=on_res)
-                finally:
-                    q.put((gen, -1, False, None, "", "done"))
+        threading.Thread(target=runner, daemon=True).start()
+        if SP.get("after") is None:
+            SP["after"] = root.after(80, _sub_pick_poll)
 
-            threading.Thread(target=runner, daemon=True).start()
+    def _sub_pick_finish(gen):
+        if gen != SP["gen"] or SP["done"]:
+            return
+        SP["done"] = True
+        nodes = SP["nodes"]
+        res = SP["results"]
+        usable = [(i, r[1]) for i, r in enumerate(res)
+                  if r and r[0] and r[1] is not None]
+        if not usable:
+            SP["stat_lbl"].configure(fg=RED)
+            SP["stat_var"].set("测速完成：%d 个节点都没测通（可能节点都失效或当前网络受限）。"
+                               "可以点「重新测速」再试，或换一条订阅。" % len(nodes))
+            return
+        usable.sort(key=lambda x: x[1])
+        bi, bms = usable[0]
+        SP["best"] = bi
+        rb = res[bi]
+        _sub_pick_paint(bi, rb[0], rb[1], rb[2], rb[3], best=True)
+        tree = SP["tree"]
+        if not SP["manual"]:
+            tree.selection_set(str(bi))
+            tree.see(str(bi))
+        kind_note = ("" if any(r and r[3] == "real" for r in res)
+                     else "（没找到 xray.exe，只测了服务器 TCP 延迟）")
+        if SP["manual"]:
+            SP["stat_lbl"].configure(fg=GREEN)
+            SP["stat_var"].set("测速完成：%d 个可用 / 共 %d 个，最快是「%s」（%d ms）%s。"
+                               "已保留你手动选中的节点，按「用这个」确认。"
+                               % (len(usable), len(nodes), _sub_pick_remark(nodes[bi]),
+                                  bms, kind_note))
+        else:
+            SP["stat_lbl"].configure(fg=GREEN)
+            SP["stat_var"].set("测速完成：%d 个可用 / 共 %d 个，已自动选中可用的最快节点"
+                               "「%s」（%d ms）%s。按「用这个」或双击确认。"
+                               % (len(usable), len(nodes), _sub_pick_remark(nodes[bi]),
+                                  bms, kind_note))
 
-        def finish_tests(gen):
-            if gen != st["gen"] or st["done"]:
-                return
-            st["done"] = True
-            res = st["results"]
-            usable = [(i, r[1]) for i, r in enumerate(res)
-                      if r and r[0] and r[1] is not None]
-            if not usable:
-                stat_lbl.configure(fg=RED)
-                stat_var.set("测速完成：%d 个节点都没测通（可能节点都失效或当前网络受限）。"
-                             "可以点「重新测速」再试，或换一条订阅。" % len(nodes))
-                return
-            usable.sort(key=lambda x: x[1])
-            bi, bms = usable[0]
-            st["best"] = bi
-            rb = res[bi]
-            paint(bi, rb[0], rb[1], rb[2], rb[3], best=True)
-            if not st["manual"]:
-                tree.selection_set(str(bi))
-                tree.see(str(bi))
-            kind_note = ("" if any(r and r[3] == "real" for r in res)
-                         else "（没找到 xray.exe，只测了服务器 TCP 延迟）")
-            if st["manual"]:
-                stat_lbl.configure(fg=GREEN)
-                stat_var.set("测速完成：%d 个可用 / 共 %d 个，最快是「%s」（%d ms）%s。"
-                             "已保留你手动选中的节点，按「用这个」确认。"
-                             % (len(usable), len(nodes), remark_of(nodes[bi]), bms, kind_note))
-            else:
-                stat_lbl.configure(fg=GREEN)
-                stat_var.set("测速完成：%d 个可用 / 共 %d 个，已自动选中可用的最快节点「%s」"
-                             "（%d ms）%s。按「用这个」或双击确认。"
-                             % (len(usable), len(nodes), remark_of(nodes[bi]), bms, kind_note))
-
-        def poll():
-            if closed["v"] or not dlg.winfo_exists():
-                return
+    def _sub_pick_poll():
+        SP["after"] = None
+        if SP.get("closed"):
+            return
+        q = SP.get("q")
+        if q is not None:
             try:
                 while True:
                     gen, i, ok, ms, msg, kind = q.get_nowait()
-                    if gen != st["gen"]:
+                    if gen != SP["gen"]:
                         continue
                     if kind == "done" or i < 0:
-                        finish_tests(gen)
+                        _sub_pick_finish(gen)
                     else:
-                        st["results"][i] = (ok, ms, msg, kind)
-                        st["received"] += 1
-                        paint(i, ok, ms, msg, kind)
-                        if not st["done"] and st["received"] < len(nodes):
-                            n_ok = sum(1 for r in st["results"] if r and r[0])
-                            stat_var.set("正在自动测速：%d / %d 完成（已发现 %d 个可用）…"
-                                         % (st["received"], len(nodes), n_ok))
+                        SP["results"][i] = (ok, ms, msg, kind)
+                        SP["received"] += 1
+                        _sub_pick_paint(i, ok, ms, msg, kind)
+                        if not SP["done"] and SP["received"] < len(SP["nodes"]):
+                            n_ok = sum(1 for r in SP["results"] if r and r[0])
+                            SP["stat_var"].set("正在自动测速：%d / %d 完成（已发现 %d 个可用）…"
+                                               % (SP["received"], len(SP["nodes"]), n_ok))
             except queue.Empty:
                 pass
-            dlg.after(80, poll)
+        if not SP.get("closed"):
+            SP["after"] = root.after(80, _sub_pick_poll)
 
-        def auto_pick():
-            if st["best"] is not None:
-                bi = st["best"]
-                st["manual"] = False
-                tree.selection_set(str(bi))
-                tree.see(str(bi))
-                stat_lbl.configure(fg=GREEN)
-                stat_var.set("已选中最快可用节点「%s」（%d ms），按「用这个」确认。"
-                             % (remark_of(nodes[bi]), st["results"][bi][1]))
-            elif st["done"]:
-                stat_lbl.configure(fg=RED)
-                stat_var.set("这次没有测到可用节点，可以点「重新测速」再试一次")
-            else:
-                st["manual"] = False
-                stat_lbl.configure(fg=AMBER)
-                stat_var.set("还在测速…测完会自动选中可用的最快节点")
+    def _sub_pick_auto():
+        tree = SP.get("tree")
+        if tree is None:
+            return
+        if SP["best"] is not None:
+            bi = SP["best"]
+            SP["manual"] = False
+            tree.selection_set(str(bi))
+            tree.see(str(bi))
+            SP["stat_lbl"].configure(fg=GREEN)
+            SP["stat_var"].set("已选中最快可用节点「%s」（%d ms），按「用这个」确认。"
+                               % (_sub_pick_remark(SP["nodes"][bi]), SP["results"][bi][1]))
+        elif SP["done"]:
+            SP["stat_lbl"].configure(fg=RED)
+            SP["stat_var"].set("这次没有测到可用节点，可以点「重新测速」再试一次")
+        else:
+            SP["manual"] = False
+            SP["stat_lbl"].configure(fg=AMBER)
+            SP["stat_var"].set("还在测速…测完会自动选中可用的最快节点")
 
-        def close():
-            closed["v"] = True
-            try:
-                dlg.destroy()
-            except Exception:
-                pass
+    def _sub_pick_take():
+        tree = SP.get("tree")
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            SP["stat_lbl"].configure(fg=AMBER)
+            SP["stat_var"].set("还没有选中节点：等测速完成会自动选中可用的最快节点，或先点一行。")
+            return
+        i = int(sel[0])
+        url = SP["url"]
+        nodes = list(SP["nodes"])
+        _sub_pick_hide()
+        _sub_apply_node(url, nodes, i)
 
-        def cancel():
-            picked["i"] = None
-            close()
+    def _sub_pick_dbl(e):
+        tree = SP.get("tree")
+        iid = tree.identify_row(e.y) if tree is not None else ""
+        if iid:
+            tree.selection_set(iid)
+            SP["manual"] = True
+            _sub_pick_take()
 
-        def take():
-            sel = tree.selection()
-            if not sel:
-                stat_lbl.configure(fg=AMBER)
-                stat_var.set("还没有选中节点：等测速完成会自动选中可用的最快节点，或先点一行。")
-                return
-            picked["i"] = int(sel[0])
-            close()
+    def _sub_pick_show(url, nodes):
+        _sub_pick_build()
+        SP["url"] = url
+        SP["nodes"] = list(nodes)
+        SP["closed"] = False
+        SP["done"] = False
+        SP["best"] = None
+        SP["manual"] = False
+        SP["info"].set("订阅：%s  ·  共 %d 个节点" % (_sub_name(url), len(nodes)))
+        tree = SP["tree"]
+        tree.delete(*tree.get_children())
+        for i in range(len(nodes)):
+            tree.insert("", "end", iid=str(i),
+                        values=_sub_pick_row_vals(i, "…", "等待测速"),
+                        tags=("testing",))
+        frame = SP["frame"]
+        frame.place(relx=0, rely=0, relwidth=1, relheight=1)
+        frame.lift()
+        if SP.get("after") is None:
+            SP["after"] = root.after(80, _sub_pick_poll)
+        _sub_pick_start()
 
-        def on_dbl(e):
-            iid = tree.identify_row(e.y)
-            if iid:
-                tree.selection_set(iid)
-                st["manual"] = True
-                take()
-
-        tree.bind("<ButtonRelease-1>", lambda e: st.__setitem__("manual", True))
-        tree.bind("<KeyRelease-Up>", lambda e: st.__setitem__("manual", True))
-        tree.bind("<KeyRelease-Down>", lambda e: st.__setitem__("manual", True))
-        tree.bind("<Double-Button-1>", on_dbl)
-        dlg.bind("<Escape>", lambda e: cancel())
-        dlg.bind("<Return>", lambda e: take())
-        dlg.protocol("WM_DELETE_WINDOW", cancel)
-        tr_tree(dlg)
-        _center(dlg)
-        dlg.after(60, poll)
-        dlg.after(120, start_tests)
-        root.wait_window(dlg)
-        return picked["i"]
+    PICK_CTL["hide"] = _sub_pick_hide
+    PICK_CTL["owner"] = node_tab
 
     def choose_node(title, labels, sub=None):
         """深色列表弹窗：从订阅里挑节点、或从历史记录里挑一条"""
