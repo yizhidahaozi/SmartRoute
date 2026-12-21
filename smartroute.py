@@ -23,6 +23,7 @@ import queue
 import shutil
 import ipaddress
 import subprocess
+import tempfile
 import traceback
 from pathlib import Path
 from urllib.parse import urlparse, parse_qsl, unquote
@@ -2857,6 +2858,196 @@ def test_core(port=None, timeout=10):
             pass
 
 
+# ------------------------------------------------------------
+# 订阅节点测速：真实连接延迟（起临时内核 → 经节点访问 generate_204）
+# ------------------------------------------------------------
+def _free_local_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _tcp_latency(host, port, timeout=2.0):
+    """TCP 握手延迟（毫秒）；连不上返回 (None, 原因)"""
+    host = str(host or "").strip()
+    try:
+        port = int(port or 0)
+    except Exception:
+        port = 0
+    if not host or not port:
+        return None, "节点信息不完整"
+    t0 = time.perf_counter()
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        try:
+            s.close()
+        except Exception:
+            pass
+    except socket.timeout:
+        return None, "服务器连接超时"
+    except Exception:
+        return None, "服务器连不上"
+    return max(1, int((time.perf_counter() - t0) * 1000)), ""
+
+
+def _probe_node_proxy(http_port, timeout=5.0):
+    """经临时内核的 HTTP 入口访问 generate_204，返回真实延迟（毫秒）和失败原因"""
+    try:
+        s = socket.create_connection(("127.0.0.1", int(http_port)), timeout=2.0)
+    except Exception:
+        return None, "内核未就绪"
+    try:
+        s.settimeout(timeout)
+        host = "www.gstatic.com"
+        req = ("GET http://%s/generate_204 HTTP/1.1\r\n"
+               "Host: %s\r\nUser-Agent: SmartRoute\r\nConnection: close\r\n\r\n"
+               % (host, host)).encode("ascii")
+        t0 = time.perf_counter()
+        s.sendall(req)
+        buf = b""
+        while b"\r\n" not in buf and len(buf) < 512:
+            chunk = s.recv(256)
+            if not chunk:
+                break
+            buf += chunk
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
+        first = buf.split(b"\r\n", 1)[0].decode("latin-1", "ignore")
+        parts = first.split()
+        code = parts[1] if len(parts) > 1 else ""
+        if code == "204" or code.startswith("2"):
+            return ms, ""
+        return None, "不可用（%s）" % (code or "无响应")
+    except socket.timeout:
+        return None, "测试超时"
+    except Exception:
+        return None, "测试失败"
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _test_node_real(node, exe, timeout=5.0):
+    """用临时内核对一个节点做真连接测速，返回 (ok, 毫秒, 失败原因)"""
+    host = str((node or {}).get("host") or "").strip()
+    try:
+        port = int((node or {}).get("port") or 0)
+    except Exception:
+        port = 0
+    if not host or not port:
+        return False, None, "节点信息不完整"
+    # 先做短超时 TCP 预检，明显连不上的不用起内核
+    if _tcp_latency(host, port, timeout=1.8)[0] is None:
+        return False, None, "服务器连不上"
+    td = None
+    proc = None
+    out = None
+    try:
+        td = tempfile.mkdtemp(prefix="sr_lat_")
+        hp = _free_local_port()
+        sp = _free_local_port()
+        for _ in range(8):
+            if sp != hp:
+                break
+            sp = _free_local_port()
+        cfg = build_xray_config(node, hp, sp)
+        cfg["log"] = {"loglevel": "warning"}
+        cfg_path = os.path.join(td, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        out = open(os.path.join(td, "out.log"), "wb")
+        proc = subprocess.Popen([str(exe), "-c", cfg_path], cwd=td,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                creationflags=CREATE_NO_WINDOW)
+        deadline = time.time() + 2.5
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if _tcp_open("127.0.0.1", hp, 0.2):
+                ready = True
+                break
+            time.sleep(0.06)
+        if not ready:
+            return False, None, "内核启动失败"
+        ms, perr = _probe_node_proxy(hp, timeout=timeout)
+        if ms is None:
+            return False, None, perr or "测试失败"
+        return True, ms, ""
+    except Exception:
+        return False, None, "测试失败"
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+        if out is not None:
+            try:
+                out.close()
+            except Exception:
+                pass
+        if td:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+def test_nodes_real_latency(nodes, timeout=5.0, workers=4, on_result=None):
+    """并发测试多个订阅节点的真连接延迟。on_result(i, ok, ms, msg, kind)
+    kind: real（真连接） / tcp（没找到内核时的降级 TCP 延迟）"""
+    nodes = list(nodes or [])
+    n = len(nodes)
+    results = [None] * n
+    if not n:
+        return results
+    exe = find_core_exe()
+    lock = threading.Lock()
+    jobs = list(range(n))
+
+    def worker():
+        while True:
+            with lock:
+                if not jobs:
+                    return
+                i = jobs.pop(0)
+            node = nodes[i]
+            try:
+                if exe:
+                    ok, ms, msg = _test_node_real(node, exe, timeout=timeout)
+                    kind = "real"
+                else:
+                    ms, err = _tcp_latency(node.get("host"), node.get("port"),
+                                           timeout=min(2.5, max(1.0, timeout)))
+                    ok, msg, kind = (ms is not None), err, "tcp"
+            except Exception:
+                ok, ms, msg, kind = False, None, "测试失败", ("real" if exe else "tcp")
+            results[i] = (ok, ms, msg, kind)
+            if on_result:
+                try:
+                    on_result(i, ok, ms, msg, kind)
+                except Exception:
+                    pass
+
+    ths = [threading.Thread(target=worker, daemon=True)
+           for _ in range(min(max(1, int(workers)), n))]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    return results
+
+
 def save_rules_quiet():
     """保存规则（静默，失败只写日志）"""
     try:
@@ -4911,9 +5102,7 @@ def build_gui(config):
                 _sub_fail("订阅里没解析出节点，内容可能不是分享链接格式")
             return
         log("订阅里解析出 %d 个节点" % len(nodes), "自动")
-        labels = [node_label(n, i) for i, n in enumerate(nodes)]
-        i = choose_node("选择订阅节点", labels,
-                        "共 %d 个节点，选中后点「用这个」只会填进表单，不会启用" % len(nodes))
+        i = choose_sub_node(nodes, url)
         if i is None:
             set_msg("已取消")
             return
@@ -5173,6 +5362,240 @@ def build_gui(config):
         _center(dlg)
         root.wait_window(dlg)
         return picked["v"]
+
+    def choose_sub_node(nodes, url):
+        """订阅节点选择窗口：自动测真实连接延迟，测完自动选中可用最快的节点"""
+        dlg = tk.Toplevel(root)
+        dlg.title("选择订阅节点 · 真实延迟测速")
+        dlg.configure(bg=BG)
+        dlg.transient(root)
+        dlg.geometry("880x600")
+        dlg.minsize(800, 500)
+        dlg.columnconfigure(0, weight=1)
+        dlg.rowconfigure(2, weight=1)
+
+        def remark_of(n):
+            return (n.get("remark") or "").strip() or ("%s:%s" % (n.get("host"), n.get("port")))
+
+        head = tk.Frame(dlg, bg=BG)
+        head.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 4))
+        tk.Label(head, text="选择订阅节点", bg=BG, fg=ACCENT,
+                 font=("微软雅黑", 13, "bold")).pack(anchor="w")
+        tk.Label(head, text="订阅：%s  ·  共 %d 个节点" % (_sub_name(url), len(nodes)),
+                 bg=BG, fg=FG, font=("微软雅黑", 10)).pack(anchor="w", pady=(4, 0))
+        tk.Label(dlg,
+                 text="打开后自动测试每个节点的真实连接延迟（经内核实际访问网页，不只是 ping 服务器），"
+                      "测完会自动选中最快且可用的节点；也可以自己点一行，再按「用这个」或双击确认。",
+                 bg=BG, fg=MUTED, font=("微软雅黑", 9), justify="left",
+                 wraplength=820).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 10))
+
+        box = tk.Frame(dlg, bg=CARD, highlightthickness=1, highlightbackground="#2b3d5c")
+        box.grid(row=2, column=0, sticky="nsew", padx=20)
+        box.rowconfigure(0, weight=1)
+        box.columnconfigure(0, weight=1)
+        cols = ("idx", "name", "proto", "server", "port", "delay", "status")
+        heads = (("#", 46), ("节点名称", 240), ("协议", 74), ("服务器", 190),
+                 ("端口", 64), ("延迟", 96), ("状态", 160))
+        tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
+        for c, (h, w) in zip(cols, heads):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="w" if c in ("name", "server", "status") else "center",
+                        stretch=(c in ("name", "server", "status")))
+        sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=4)
+        sb.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
+        tree.tag_configure("ok", foreground=GREEN)
+        tree.tag_configure("best", foreground="#7ef0c0")
+        tree.tag_configure("bad", foreground=RED)
+        tree.tag_configure("testing", foreground=AMBER)
+
+        def row_vals(i, delay, status):
+            n = nodes[i]
+            return ("%02d" % (i + 1), remark_of(n), str(n.get("proto") or "?").upper(),
+                    str(n.get("host") or ""), str(n.get("port") or ""), delay, status)
+
+        for i in range(len(nodes)):
+            tree.insert("", "end", iid=str(i), values=row_vals(i, "…", "等待测速"),
+                        tags=("testing",))
+
+        stat_var = tk.StringVar(value="准备测速…")
+        stat_lbl = tk.Label(dlg, textvariable=stat_var, bg=BG, fg=MUTED,
+                            font=("微软雅黑", 9), justify="left", anchor="w",
+                            wraplength=820)
+        stat_lbl.grid(row=3, column=0, sticky="w", padx=20, pady=(10, 6))
+
+        foot = tk.Frame(dlg, bg=BG)
+        foot.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 16))
+        btn(foot, "⟳ 重新测速", command=lambda: start_tests()).pack(side="left")
+        btn(foot, "⚡ 自动选最快", command=lambda: auto_pick()).pack(side="left", padx=8)
+        btn(foot, "用这个", kind="go", command=lambda: take()).pack(side="right")
+        btn(foot, "取消", command=lambda: cancel()).pack(side="right", padx=8)
+
+        q = queue.Queue()
+        picked = {"i": None}
+        closed = {"v": False}
+        st = {"gen": 0, "results": [None] * len(nodes), "received": 0,
+              "done": False, "best": None, "manual": False}
+
+        def paint(i, ok, ms, msg, kind, best=False):
+            iid = str(i)
+            if not tree.exists(iid):
+                return
+            if ok:
+                delay = ("%d ms" % ms) if ms < 1000 else ("%.2f s" % (ms / 1000.0))
+                status = "可用" if kind == "real" else "可用（TCP）"
+                if best:
+                    status += " · ★最快"
+                tree.item(iid, values=row_vals(i, delay, status),
+                          tags=("best",) if best else ("ok",))
+            else:
+                tree.item(iid, values=row_vals(i, "—", (msg or "不可用")[:18]),
+                          tags=("bad",))
+
+        def start_tests():
+            if closed["v"] or not dlg.winfo_exists():
+                return
+            st["gen"] += 1
+            gen = st["gen"]
+            st["results"] = [None] * len(nodes)
+            st["received"] = 0
+            st["done"] = False
+            st["best"] = None
+            st["manual"] = False
+            sel = tree.selection()
+            if sel:
+                tree.selection_remove(sel)
+            for i in range(len(nodes)):
+                tree.item(str(i), values=row_vals(i, "…", "测速中"), tags=("testing",))
+            stat_lbl.configure(fg=AMBER)
+            stat_var.set("正在自动测速：%d 个节点并发做真实连接测试（每个节点最多等几秒）…"
+                         % len(nodes))
+
+            def on_res(i, ok, ms, msg, kind):
+                q.put((gen, i, ok, ms, msg, kind))
+
+            def runner():
+                try:
+                    test_nodes_real_latency(nodes, timeout=5.0, workers=4,
+                                            on_result=on_res)
+                finally:
+                    q.put((gen, -1, False, None, "", "done"))
+
+            threading.Thread(target=runner, daemon=True).start()
+
+        def finish_tests(gen):
+            if gen != st["gen"] or st["done"]:
+                return
+            st["done"] = True
+            res = st["results"]
+            usable = [(i, r[1]) for i, r in enumerate(res)
+                      if r and r[0] and r[1] is not None]
+            if not usable:
+                stat_lbl.configure(fg=RED)
+                stat_var.set("测速完成：%d 个节点都没测通（可能节点都失效或当前网络受限）。"
+                             "可以点「重新测速」再试，或换一条订阅。" % len(nodes))
+                return
+            usable.sort(key=lambda x: x[1])
+            bi, bms = usable[0]
+            st["best"] = bi
+            rb = res[bi]
+            paint(bi, rb[0], rb[1], rb[2], rb[3], best=True)
+            if not st["manual"]:
+                tree.selection_set(str(bi))
+                tree.see(str(bi))
+            kind_note = ("" if any(r and r[3] == "real" for r in res)
+                         else "（没找到 xray.exe，只测了服务器 TCP 延迟）")
+            if st["manual"]:
+                stat_lbl.configure(fg=GREEN)
+                stat_var.set("测速完成：%d 个可用 / 共 %d 个，最快是「%s」（%d ms）%s。"
+                             "已保留你手动选中的节点，按「用这个」确认。"
+                             % (len(usable), len(nodes), remark_of(nodes[bi]), bms, kind_note))
+            else:
+                stat_lbl.configure(fg=GREEN)
+                stat_var.set("测速完成：%d 个可用 / 共 %d 个，已自动选中可用的最快节点「%s」"
+                             "（%d ms）%s。按「用这个」或双击确认。"
+                             % (len(usable), len(nodes), remark_of(nodes[bi]), bms, kind_note))
+
+        def poll():
+            if closed["v"] or not dlg.winfo_exists():
+                return
+            try:
+                while True:
+                    gen, i, ok, ms, msg, kind = q.get_nowait()
+                    if gen != st["gen"]:
+                        continue
+                    if kind == "done" or i < 0:
+                        finish_tests(gen)
+                    else:
+                        st["results"][i] = (ok, ms, msg, kind)
+                        st["received"] += 1
+                        paint(i, ok, ms, msg, kind)
+                        if not st["done"] and st["received"] < len(nodes):
+                            n_ok = sum(1 for r in st["results"] if r and r[0])
+                            stat_var.set("正在自动测速：%d / %d 完成（已发现 %d 个可用）…"
+                                         % (st["received"], len(nodes), n_ok))
+            except queue.Empty:
+                pass
+            dlg.after(80, poll)
+
+        def auto_pick():
+            if st["best"] is not None:
+                bi = st["best"]
+                st["manual"] = False
+                tree.selection_set(str(bi))
+                tree.see(str(bi))
+                stat_lbl.configure(fg=GREEN)
+                stat_var.set("已选中最快可用节点「%s」（%d ms），按「用这个」确认。"
+                             % (remark_of(nodes[bi]), st["results"][bi][1]))
+            elif st["done"]:
+                stat_lbl.configure(fg=RED)
+                stat_var.set("这次没有测到可用节点，可以点「重新测速」再试一次")
+            else:
+                st["manual"] = False
+                stat_lbl.configure(fg=AMBER)
+                stat_var.set("还在测速…测完会自动选中可用的最快节点")
+
+        def close():
+            closed["v"] = True
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        def cancel():
+            picked["i"] = None
+            close()
+
+        def take():
+            sel = tree.selection()
+            if not sel:
+                stat_lbl.configure(fg=AMBER)
+                stat_var.set("还没有选中节点：等测速完成会自动选中可用的最快节点，或先点一行。")
+                return
+            picked["i"] = int(sel[0])
+            close()
+
+        def on_dbl(e):
+            iid = tree.identify_row(e.y)
+            if iid:
+                tree.selection_set(iid)
+                st["manual"] = True
+                take()
+
+        tree.bind("<ButtonRelease-1>", lambda e: st.__setitem__("manual", True))
+        tree.bind("<KeyRelease-Up>", lambda e: st.__setitem__("manual", True))
+        tree.bind("<KeyRelease-Down>", lambda e: st.__setitem__("manual", True))
+        tree.bind("<Double-Button-1>", on_dbl)
+        dlg.bind("<Escape>", lambda e: cancel())
+        dlg.bind("<Return>", lambda e: take())
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        tr_tree(dlg)
+        _center(dlg)
+        dlg.after(60, poll)
+        dlg.after(120, start_tests)
+        root.wait_window(dlg)
+        return picked["i"]
 
     def choose_node(title, labels, sub=None):
         """深色列表弹窗：从订阅里挑节点、或从历史记录里挑一条"""
