@@ -60,8 +60,8 @@ EN = {
     "智能总览": "Overview",
     "进程分流": "App Rules",
     "域名规则": "Domain Rules",
-    "内置节点": "Built-in Node",
-    "上游节点": "Upstream",
+    "多功能订阅": "Multi-Sub",
+    "上游代理": "Upstream Proxy",
     "运行日志": "Logs",
     # —— 总览页 ——
     "程序已在后台全自动运行": "Running automatically in the background",
@@ -88,12 +88,12 @@ EN = {
     "开机自启（登录后自动在托盘运行）": "Start on login (tray)",
     "系统代理守护（被其它软件改后自动接回）": "Proxy guard (auto re-apply if changed)",
     # —— 上游页 ——
-    "上游 = 你要借道的那台代理（局域网里的路由器、另一台电脑、别的代理软件）。它和「内置节点」二选一：内置节点一开，上游自动让位，绝不叠加使用。":
-        "Upstream = a proxy you borrow (router, another PC, another proxy app). It and Built-in Node are mutually exclusive: enabling the node takes over automatically.",
-    "启用上游节点": "Enable upstream proxy",
+    "上游 = 你要借道的那台代理（局域网里的路由器、另一台电脑、别的代理软件）。支持 HTTP / SOCKS5（自动识别）。它和「多功能订阅」二选一：多功能订阅一开，上游自动让位，绝不叠加使用。":
+        "Upstream = a proxy you borrow (router, another PC, another proxy app). HTTP / SOCKS5 are auto-detected. It and Multi-Sub are mutually exclusive: enabling it takes over automatically.",
+    "启用上游代理": "Enable upstream proxy",
     "上游不通时允许直连（关掉 = 拦截，不暴露真实 IP）": "Allow direct fallback if upstream fails (off = block, no IP leak)",
     "安全 DNS：域名经代理 DoH 解析（防 DNS 泄漏）": "Secure DNS: resolve via DoH through proxy (no DNS leak)",
-    "内置节点正在独占，上游开关暂时不生效": "Built-in node is in control; upstream switch inactive",
+    "多功能订阅正在独占，上游开关暂时不生效": "Multi-Sub is in control; upstream switch inactive",
     "上游已关闭": "Upstream disabled",
     "⟳ 立即自动扫描": "⟳ Scan Now",
     "手动地址：": "Address: ",
@@ -105,9 +105,9 @@ EN = {
     "密码：": "Pass: ",
     "保存账号": "Save",
     "（上游需要认证时才填，HTTP / SOCKS5 都支持）": "(only if upstream needs auth; HTTP / SOCKS5)",
-    # —— 内置节点页 ——
-    "独立开关。开了它，「上游节点」自动让位——两个不会同时用，不存在打架。关掉就回到上游节点 / 自动扫描。":
-        "Independent switch. When on, Upstream steps aside — they never fight. Turn off to go back to Upstream / auto-scan.",
+    # —— 多功能订阅页 ——
+    "独立开关。开了它，「上游代理」自动让位——两个不会同时用，不存在打架。关掉就回到上游代理 / 自动扫描。":
+        "Independent switch. When on, Upstream Proxy steps aside — they never fight. Turn off to go back to Upstream Proxy / auto-scan.",
     "① 链接 / 订阅": "① Link / Sub",
     "粘贴": "Paste",
     "解析": "Parse",
@@ -120,7 +120,7 @@ EN = {
     "密码（Trojan、SS 必填）": "Password (Trojan, SS)",
     "路径（ws / grpc 用）": "Path (ws / grpc)",
     "SNI / 伪装域名": "SNI / Fake host",
-    "● 启用内置节点": "● Enable Node",
+    "● 启用多功能订阅": "● Enable Multi-Sub",
     "停用": "Disable",
     "测试节点": "Test Node",
     "节点不通时允许直连": "Allow direct fallback",
@@ -128,11 +128,11 @@ EN = {
     "⟳ 刷新订阅": "⟳ Refresh Sub",
     "节点不通自动换下一个": "Auto-switch on failure",
     "定时刷新订阅": "Auto-refresh subscription",
-    "内置节点运行中": "Built-in node running",
+    "多功能订阅运行中": "Multi-Sub running",
     "已开启，但内核没在跑": "Enabled, but core isn't running",
-    "内置节点未启用": "Built-in node disabled",
-    "内置节点运行中（%s）": "Built-in node running (%s)",
-    "内置节点已开启但内核没在跑": "Built-in node enabled but core isn't running",
+    "多功能订阅未启用": "Multi-Sub disabled",
+    "多功能订阅运行中（%s）": "Multi-Sub running (%s)",
+    "多功能订阅已开启但内核没在跑": "Multi-Sub enabled but core isn't running",
     "还没有配置节点": "No node configured",
     "未知": "Unknown",
     # —— 进程页 / 域名页 ——
@@ -155,8 +155,8 @@ EN = {
     # —— 动作名 ——
     "智能（默认）": "Smart (default)",
     # —— 动态出口文字 ——
-    "内置节点独占（本地 %d）": "Built-in node (local %d)",
-    "内置节点已开启但内核没在跑（已拦截，不会偷偷直连）": "Built-in node enabled but core isn't running (blocked, no silent direct)",
+    "多功能订阅独占（本地 %d）": "Multi-Sub (local %d)",
+    "多功能订阅已开启但内核没在跑（已拦截，不会偷偷直连）": "Multi-Sub enabled but core isn't running (blocked, no silent direct)",
     "上游已关闭（需要代理的流量直连）": "Upstream disabled (proxy traffic goes direct)",
     "HTTP 代理": "HTTP proxy",
     "SOCKS 代理": "SOCKS proxy",
@@ -221,7 +221,7 @@ EN = {
     "没启动（只影响 Telegram / 游戏等只认 SOCKS5 的程序）": "not running (affects Telegram / games that only use SOCKS5)",
     "127.0.0.1:%d 连不上": "127.0.0.1:%d unreachable",
     "当前出口": "Current exit",
-    "内置节点开着但内核没在跑 —— ": "built-in node enabled but core isn't running — ",
+    "多功能订阅开着但内核没在跑 —— ": "Multi-Sub enabled but core isn't running — ",
     "已拦截，不会直连": "blocked, no direct fallback",
     "请求会回退直连": "requests fall back to direct",
     "（境外网站现在会直连，真实 IP 会暴露）": " (overseas sites go direct now; real IP exposed)",
@@ -298,8 +298,8 @@ EN = {
         "Config exported to://n%s//n//nNote: it contains subscription URLs and nodes — do not share it.",
     "将用文件里的配置覆盖当前全部配置\n（进程/域名规则、上游、节点、订阅、DNS 等），并立即生效。\n\n当前配置会自动备份到 备份 文件夹。\n继续吗？":
         "This replaces all current settings\n(app/domain rules, upstream, node, subscription, DNS, ...) and takes effect immediately.\n\nCurrent config will be backed up to the 备份 folder.\nContinue?",
-    "配置已导入并生效。\n如果内置节点的开关状态有变化，请到「内置节点」页点「启用」或「停用」。":
-        "Config imported and applied.\nIf the built-in node switch changed, go to the Built-in Node tab and click Enable / Disable.",
+    "配置已导入并生效。\n如果多功能订阅的开关状态有变化，请到「多功能订阅」页点「启用」或「停用」。":
+        "Config imported and applied.\nIf the Multi-Sub switch changed, go to the Multi-Sub tab and click Enable / Disable.",
 }
 
 
@@ -1189,7 +1189,7 @@ def arp_hosts():
 
 def scan_upstream(quick=False):
     if core_cfg().get("enabled"):
-        log("内置节点正在独占上游，扫描跳过（先停用内置节点才会用到局域网上游）", "自动")
+        log("多功能订阅正在独占上游，扫描跳过（先停用多功能订阅才会用到局域网上游）", "自动")
         return []
     if not up_cfg().get("enabled", True):
         log("上游开关是关着的，扫描跳过", "自动")
@@ -1273,7 +1273,7 @@ def _selfcheck():
                 return True
         except Exception as e:
             err = str(e)
-    log("代理自检失败：%s。接管已写入，但流量出不去 —— 请检查上游代理或内置节点是否可用"
+    log("代理自检失败：%s。接管已写入，但流量出不去 —— 请检查上游代理或多功能订阅是否可用"
         % (err or "超时"), "错误")
     return False
 
@@ -1362,7 +1362,7 @@ def run_health_checks():
         if c.get("enabled"):
             if core_running():
                 return (L("当前出口"), "ok", txt)
-            return (L("当前出口"), "bad", L("内置节点开着但内核没在跑 —— ") +
+            return (L("当前出口"), "bad", L("多功能订阅开着但内核没在跑 —— ") +
                     (L("已拦截，不会直连") if leak_blocked() else L("请求会回退直连")))
         if get_upstream():
             return (L("当前出口"), "ok", txt)
@@ -1478,7 +1478,7 @@ def _is_self(host, port):
 
 
 def up_cfg():
-    """上游节点配置（存在 rules.json 的 upstream 段）"""
+    """上游代理配置（存在 rules.json 的 upstream 段）"""
     u = RULES.get("upstream")
     if not isinstance(u, dict):
         u = {}
@@ -1493,9 +1493,9 @@ def get_upstream():
     """唯一出口：任何时刻只有一个上游生效，绝不叠加。
 
     仲裁顺序
-      1. 内置节点开关打开 → 独占。内核在跑就用它；内核没跑就返回 None
+      1. 多功能订阅开关打开 → 独占。内核在跑就用它；内核没跑就返回 None
          （由 core_strict 拦截），绝不偷偷换别的出口 —— 否则就是「打架」。
-      2. 内置节点关着 + 上游开关打开 → 手动固定 → 自动扫描结果
+      2. 多功能订阅关着 + 上游开关打开 → 手动固定 → 自动扫描结果
       3. 上游开关也关着 → 没有上游，需要走代理的请求直接直连（由你自觉）
     """
     c = core_cfg()
@@ -1529,8 +1529,8 @@ def upstream_text():
     c = core_cfg()
     if c.get("enabled"):
         if core_running():
-            return L("内置节点独占（本地 %d）") % int(c.get("http_port") or CORE_HTTP_PORT)
-        return L("内置节点已开启但内核没在跑（已拦截，不会偷偷直连）")
+            return L("多功能订阅独占（本地 %d）") % int(c.get("http_port") or CORE_HTTP_PORT)
+        return L("多功能订阅已开启但内核没在跑（已拦截，不会偷偷直连）")
     u = up_cfg()
     if not u.get("enabled", True):
         return L("上游已关闭（需要代理的流量直连）")
@@ -1596,7 +1596,7 @@ def cached_new_update():
 
 
 # ============================================================
-# 内置节点（融合 v2rayN 的节点能力）
+# 多功能订阅（融合 v2rayN 的节点能力）
 # 不再依赖 v2rayN 界面：自己解析分享链接 → 生成内核配置 → 启动内核 → 当作上游
 # 支持 vmess / vless（含 reality）/ trojan / shadowsocks / socks / http
 # ============================================================
@@ -1611,7 +1611,7 @@ CORE_ERR_HINT = []
 
 
 def core_cfg():
-    """内置节点配置（存在 rules.json 的 core 段）"""
+    """多功能订阅配置（存在 rules.json 的 core 段）"""
     c = RULES.get("core")
     if not isinstance(c, dict):
         c = {}
@@ -1635,7 +1635,7 @@ def core_cfg():
 
 
 def core_strict():
-    """内置节点开关一打开就进严格模式：走代理的请求只许从这个节点出去。
+    """多功能订阅开关一打开就进严格模式：走代理的请求只许从这个节点出去。
 
     注意这里**不看内核是否在跑**。如果内核挂了却放行直连，用户以为在用节点，
     实际暴露真实 IP —— 那正是最危险的情况。内核挂了就拦截并写日志，
@@ -1647,8 +1647,8 @@ def core_strict():
 def leak_blocked():
     """走代理的请求在「出口不可用」时，是否必须拦截而不是悄悄直连。
 
-    - 内置节点开着：独占，只看它自己的「允许直连」开关（core_strict）。
-    - 内置节点关着、用上游：看「上游不通时允许直连」开关（默认开，保持老行为）。
+    - 多功能订阅开着：独占，只看它自己的「允许直连」开关（core_strict）。
+    - 多功能订阅关着、用上游：看「上游不通时允许直连」开关（默认开，保持老行为）。
     """
     c = core_cfg()
     if c.get("enabled"):
@@ -2296,7 +2296,7 @@ def notify_ui():
 def _watchdog_once():
     c = core_cfg()
 
-    # 1) 内置节点开着：定期探活，连续两次不通就换节点
+    # 1) 多功能订阅开着：定期探活，连续两次不通就换节点
     if c.get("enabled"):
         if not core_running():
             # 起不来就退避重试，别每 40 秒刷一遍失败日志
@@ -2335,7 +2335,7 @@ def _watchdog_once():
                 refresh_subscription()
         return
 
-    # 3) 内置节点关着：上游是自动模式却没上游，就重扫一次
+    # 3) 多功能订阅关着：上游是自动模式却没上游，就重扫一次
     u = up_cfg()
     if u.get("enabled", True) and u.get("mode", "auto") == "auto" and not get_upstream():
         scan_upstream(quick=True)
@@ -2747,7 +2747,7 @@ def start_core(node=None, save=True):
                 cfg["enabled"] = True
                 if save:
                     save_rules_quiet()
-                log("内置节点已启用：%s（本地端口 %d）" % (node_summary(node), http_port), "自动")
+                log("多功能订阅已启用：%s（本地端口 %d）" % (node_summary(node), http_port), "自动")
                 return True
             time.sleep(0.15)
 
@@ -2818,7 +2818,7 @@ def _hidden_startup():
 
 
 def test_core(port=None, timeout=10):
-    """通过内置节点拉一次真实网页，验证链路是不是真的能出去"""
+    """通过多功能订阅拉一次真实网页，验证链路是不是真的能出去"""
     port = int(port or core_cfg().get("http_port") or CORE_HTTP_PORT)
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=4)
@@ -2871,10 +2871,10 @@ def save_rules_quiet():
 def core_status_text():
     c = core_cfg()
     if not c.get("enabled"):
-        return L("内置节点未启用")
+        return L("多功能订阅未启用")
     if core_running():
-        return L("内置节点运行中（%s）") % node_summary(c.get("node") or {})
-    return L("内置节点已开启但内核没在跑")
+        return L("多功能订阅运行中（%s）") % node_summary(c.get("node") or {})
+    return L("多功能订阅已开启但内核没在跑")
 
 
 # ============================================================
@@ -3307,7 +3307,7 @@ def _idna_bytes(host):
 
 
 def _upstream_auth(up):
-    """上游代理的账号密码（配置在 upstream 段）。内置节点是本地端口，不需要认证"""
+    """上游代理的账号密码（配置在 upstream 段）。多功能订阅是本地端口，不需要认证"""
     try:
         c = core_cfg()
         if (str(up[0]) in ("127.0.0.1", "localhost")
@@ -3346,7 +3346,7 @@ def _connect_upstream(up, host, port):
             raise RuntimeError("上游 SOCKS 握手失败")
         if head[1] == 2:
             if not user:
-                raise RuntimeError("上游 SOCKS 需要账号密码（去「上游节点」页填）")
+                raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
             s.sendall(_socks_auth_packet(user, pw))
             ar = s.recv(2)
             if len(ar) < 2 or ar[1] != 0:
@@ -3381,7 +3381,7 @@ def _connect_upstream(up, host, port):
         except Exception:
             pass
         raise RuntimeError("上游代理账号或密码不对" if user
-                           else "上游代理需要账号密码（去「上游节点」页填）")
+                           else "上游代理需要账号密码（去「上游代理」页填）")
     if b" 200 " not in first:
         raise RuntimeError("上游代理拒绝连接")
     return s
@@ -3525,7 +3525,7 @@ class Socks5Handler(socketserver.BaseRequestHandler):
                         tunnel = _connect_upstream(up, host, port)
                     except Exception as e:
                         if strict:
-                            log("内置节点连接失败（%s），已拦截，没有回退直连" % e, "错误")
+                            log("多功能订阅连接失败（%s），已拦截，没有回退直连" % e, "错误")
                             self._reply(5)
                             return
                         log("上游连接失败（%s），自动改用直连" % e, "自动")
@@ -3585,8 +3585,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _deny(self, code, why):
         """拦下来直接告诉客户端，不偷偷直连"""
         try:
-            body = ("内置节点连接失败：%s\n\n可能原因：节点已失效、参数不对、或服务器暂时不可达。\n"
-                    "需要临时放行可到「内置节点」页勾选「连不上时允许直连」。" % why).encode("utf-8")
+            body = ("多功能订阅连接失败：%s\n\n可能原因：节点已失效、参数不对、或服务器暂时不可达。\n"
+                    "需要临时放行可到「多功能订阅」页勾选「连不上时允许直连」。" % why).encode("utf-8")
             head = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
                     "Content-Length: %d\r\nConnection: close\r\n\r\n"
                     % (code, "Bad Gateway" if code == 502 else "Service Unavailable", len(body)))
@@ -3612,14 +3612,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         tunnel = _connect_upstream(up, host, port)
                     except Exception as e:
                         if strict:
-                            log("内置节点连接失败（%s），已拦截，没有回退直连" % e, "错误")
+                            log("多功能订阅连接失败（%s），已拦截，没有回退直连" % e, "错误")
                             self._deny(502, str(e))
                             return
                         log("上游连接失败（%s），自动改用直连" % e, "自动")
                         tunnel = None
                 else:
                     if strict:
-                        log("内置节点没就绪，已拦截，没有回退直连", "错误")
+                        log("多功能订阅没就绪，已拦截，没有回退直连", "错误")
                         self._deny(503, "节点未就绪")
                         return
                     log("暂无可用上游，自动改用直连", "自动")
@@ -3657,7 +3657,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         strict = leak_blocked()
         if use_up and not up:
             if strict:
-                log("内置节点没就绪，已拦截，没有回退直连", "错误")
+                log("多功能订阅没就绪，已拦截，没有回退直连", "错误")
                 self._deny(503, "节点未就绪")
                 return
             use_up = False
@@ -3693,7 +3693,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.connection.sendall(data)
         except Exception as e:
             if use_up and strict:
-                log("内置节点请求失败（%s），已拦截，没有回退直连" % e, "错误")
+                log("多功能订阅请求失败（%s），已拦截，没有回退直连" % e, "错误")
                 self._deny(502, str(e))
             else:
                 log("请求 %s 失败：%s" % (host, e), "警告")
@@ -4455,14 +4455,14 @@ def build_gui(config):
     btn(dbtns, "删除选中", kind="danger", command=lambda: del_domain()
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-    # ---------- 内置节点（融合 v2rayN 节点能力）----------
+    # ---------- 多功能订阅（融合 v2rayN 节点能力）----------
     node_tab = ttk.Frame(content, padding=16)
-    _register_page(node_tab, "内置节点")
+    _register_page(node_tab, "多功能订阅")
     node_tab.columnconfigure(0, weight=1)
 
     ttk.Label(node_tab,
-              text="独立开关。开了它，「上游节点」自动让位——两个不会同时用，不存在打架。"
-                   "关掉就回到上游节点 / 自动扫描。",
+              text="独立开关。开了它，「上游代理」自动让位——两个不会同时用，不存在打架。"
+                   "关掉就回到上游代理 / 自动扫描。",
               foreground=MUTED).grid(row=0, column=0, sticky="w", pady=(0, 12))
 
     _nc = core_cfg()
@@ -4555,7 +4555,7 @@ def build_gui(config):
     # 开关与测试
     act = ttk.Frame(node_tab)
     act.grid(row=4, column=0, sticky="ew", pady=(4, 0))
-    btn(act, "● 启用内置节点", kind="go", command=lambda: on_enable()).pack(side="left")
+    btn(act, "● 启用多功能订阅", kind="go", command=lambda: on_enable()).pack(side="left")
     btn(act, "停用", kind="danger", command=lambda: on_disable()).pack(side="left", padx=8)
     btn(act, "测试节点", kind="warn", command=lambda: on_test()).pack(side="left")
 
@@ -4605,19 +4605,19 @@ def build_gui(config):
                  command=lambda: on_auto_refresh(), parent_bg=BG,
                  width=46, height=24).pack(side="left", padx=(12, 0))
 
-    # ---------- 上游节点 ----------
+    # ---------- 上游代理 ----------
     up_tab = ttk.Frame(content, padding=16)
-    _register_page(up_tab, "上游节点")
+    _register_page(up_tab, "上游代理")
     ttk.Label(up_tab,
               text="上游 = 你要借道的那台代理（局域网里的路由器、另一台电脑、别的代理软件）。"
-                   "它和「内置节点」二选一：内置节点一开，上游自动让位，绝不叠加使用。",
+                   "支持 HTTP / SOCKS5（自动识别）。它和「多功能订阅」二选一：多功能订阅一开，上游自动让位，绝不叠加使用。",
               foreground=MUTED, wraplength=740).pack(anchor="w", pady=(0, 12))
 
     up_en_var = tk.BooleanVar(value=bool(up_cfg().get("enabled", True)))
     up_excl_var = tk.StringVar(value="")
     head = ttk.Frame(up_tab)
     head.pack(anchor="w", pady=(0, 4))
-    ToggleSwitch(head, "启用上游节点", up_en_var,
+    ToggleSwitch(head, "启用上游代理", up_en_var,
                  command=lambda: on_up_enabled(), parent_bg=BG,
                  width=54, height=28, font=("微软雅黑", 11, "bold"),
                  padx=10).pack(side="left")
@@ -4731,7 +4731,7 @@ def build_gui(config):
     btn(lbtns, "清空日志", kind="danger",
         command=lambda: clear_log()).pack(side="right")
 
-    # ---------- 内置节点操作 ----------
+    # ---------- 多功能订阅操作 ----------
     PROTO_REV = {"vmess": "VMess", "vless": "VLESS", "trojan": "Trojan",
                  "shadowsocks": "SS", "socks": "SOCKS5", "http": "HTTP"}
     PROTO_MAP = {v: k for k, v in PROTO_REV.items()}
@@ -4740,13 +4740,13 @@ def build_gui(config):
         c = core_cfg()
         if core_running():
             core_lamp.config(fg=GREEN)
-            node_state_var.set(L("内置节点运行中"))
+            node_state_var.set(L("多功能订阅运行中"))
         elif c.get("enabled"):
             core_lamp.config(fg=AMBER)
             node_state_var.set(L("已开启，但内核没在跑"))
         else:
             core_lamp.config(fg=MUTED)
-            node_state_var.set(L("内置节点未启用"))
+            node_state_var.set(L("多功能订阅未启用"))
         node_info_var.set(node_summary(c.get("node") or {}))
 
     def set_msg(text, ok=None):
@@ -4846,8 +4846,8 @@ def build_gui(config):
         set_node_state()
         refresh_up()
         set_msg("已解析：%s。%s" % (node_summary(node),
-                                    "内核还在跑旧节点，点「启用内置节点」才会切换"
-                                    if core_running() else "确认没问题再点「启用内置节点」"), True)
+                                    "内核还在跑旧节点，点「启用多功能订阅」才会切换"
+                                    if core_running() else "确认没问题再点「启用多功能订阅」"), True)
         log("已解析节点：%s（只解析，未启用）" % node_summary(node), "自动")
 
     def on_enable():
@@ -4856,7 +4856,7 @@ def build_gui(config):
         node = collect_manual()
         if not node.get("host") and raw:
             if is_sub_url(raw):
-                set_msg("订阅要先点「解析」选一个节点，再点「启用内置节点」", False)
+                set_msg("订阅要先点「解析」选一个节点，再点「启用多功能订阅」", False)
                 return
             try:
                 node = parse_share_link(raw)
@@ -4937,8 +4937,8 @@ def build_gui(config):
         refresh_up()
         set_msg("已解析订阅：共 %d 个节点，当前选中「%s」。%s"
                 % (len(nodes), node_summary(node),
-                   "内核还在跑旧节点，点「启用内置节点」才会切换"
-                   if core_running() else "点「启用内置节点」才会连上"), True)
+                   "内核还在跑旧节点，点「启用多功能订阅」才会切换"
+                   if core_running() else "点「启用多功能订阅」才会连上"), True)
         log("已解析订阅节点：%s（订阅共 %d 个节点，已存进节点池；只解析未启用）"
             % (node_summary(node), len(nodes)), "自动")
 
@@ -4951,10 +4951,10 @@ def build_gui(config):
         refresh_up()
         if ok:
             set_msg("")
-            log("内置节点已接管：需要走代理的流量都从这个节点出去", "自动")
+            log("多功能订阅已接管：需要走代理的流量都从这个节点出去", "自动")
         else:
             msg = CORE_ERR or "节点启动失败"
-            set_msg(msg + "（可以再点一次「启用内置节点」重试）", False)
+            set_msg(msg + "（可以再点一次「启用多功能订阅」重试）", False)
 
     def on_disable():
         c = core_cfg()
@@ -4964,11 +4964,11 @@ def build_gui(config):
         set_node_state()
         refresh_up()
         set_msg("")
-        log("内置节点已停用，当前出口：%s" % upstream_text(), "自动")
+        log("多功能订阅已停用，当前出口：%s" % upstream_text(), "自动")
 
     def on_test():
         if not core_running():
-            set_msg("先点「启用内置节点」，再测试", False)
+            set_msg("先点「启用多功能订阅」，再测试", False)
             return
         set_msg("正在测试节点连接…")
         port = int(core_cfg().get("http_port") or CORE_HTTP_PORT)
@@ -5026,7 +5026,7 @@ def build_gui(config):
         up_var.set(L("当前出口：") + upstream_text())
         try:
             if c.get("enabled"):
-                up_excl_var.set(L("内置节点正在独占，上游开关暂时不生效"))
+                up_excl_var.set(L("多功能订阅正在独占，上游开关暂时不生效"))
             elif not up_cfg().get("enabled", True):
                 up_excl_var.set(L("上游已关闭"))
             else:
@@ -5629,7 +5629,7 @@ def build_gui(config):
             Path(path).name, len(RULES.get("process_rules") or {}),
             len(RULES.get("domain_rules") or [])), "自动")
         messagebox.showinfo(L("导入成功"),
-                            L("配置已导入并生效。\n如果内置节点的开关状态有变化，请到「内置节点」页点「启用」或「停用」。"))
+                            L("配置已导入并生效。\n如果多功能订阅的开关状态有变化，请到「多功能订阅」页点「启用」或「停用」。"))
 
     def add_proc_manual():
         name = ask_text("手动添加进程", "输入要单独设置的进程名", "studio64.exe")
@@ -5683,14 +5683,14 @@ def build_gui(config):
         save_rules()
         refresh_up()
         if u["enabled"]:
-            log("上游节点已开启（%s）"
+            log("上游代理已开启（%s）"
                 % ("手动固定 %s:%s" % (u.get("host"), u.get("http_port"))
                    if u.get("mode") == "manual" and u.get("host") else "自动扫描"),
                 "自动")
             if u.get("mode", "auto") == "auto":
                 threading.Thread(target=do_scan_up, daemon=True).start()
         else:
-            log("上游节点已关闭：需要走代理的请求现在直连（内置节点不受影响）", "警告")
+            log("上游代理已关闭：需要走代理的请求现在直连（多功能订阅不受影响）", "警告")
 
     def manual_upstream():
         h, p = host_var.get().strip(), port_var.get().strip()
@@ -5704,7 +5704,7 @@ def build_gui(config):
         refresh_up()
         log("上游已手动固定为 %s:%s" % (h, p), "自动")
         if core_cfg().get("enabled"):
-            log("注意：内置节点还开着，它优先。要用这个上游，先在「内置节点」页点「停用」", "警告")
+            log("注意：多功能订阅还开着，它优先。要用这个上游，先在「多功能订阅」页点「停用」", "警告")
 
     def auto_upstream():
         u = up_cfg()
@@ -6103,20 +6103,20 @@ def main():
     except Exception as e:
         log("SOCKS5 入口启动失败：%s" % e, "警告")
 
-    # 内置节点：上次开着就自动恢复（后台进行，不拖慢界面）
+    # 多功能订阅：上次开着就自动恢复（后台进行，不拖慢界面）
     def _boot_core():
         c = core_cfg()
         if start_core(c.get("node")):
             return
         # 启动失败绝不偷偷换成局域网/直连：否则界面写着「用节点」实际没走，
         # 那才是真正会出事的情况。严格模式照拦，看护线程一直重试。
-        log("内置节点没能启动：代理流量已被拦截（不会偷跑直连）。看护线程会继续重试", "错误")
+        log("多功能订阅没能启动：代理流量已被拦截（不会偷跑直连）。看护线程会继续重试", "错误")
         if c.get("auto_switch") and pool_nodes():
             switch_node("启动失败")
 
     _c = core_cfg()
     if _c.get("enabled") and (_c.get("node") or {}).get("host"):
-        log("正在按上次的设置恢复内置节点…", "自动")
+        log("正在按上次的设置恢复多功能订阅…", "自动")
         threading.Thread(target=_boot_core, daemon=True).start()
     elif up_cfg().get("enabled", True) and up_cfg().get("mode", "auto") == "auto":
         threading.Thread(target=lambda: scan_upstream(quick=True), daemon=True).start()

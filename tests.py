@@ -98,9 +98,9 @@ def test_leak_blocked():
     setup(core=False, up=False, up_fb=False)
     check("上游关着 -> 不拦截（本来就没代理）", sr.leak_blocked() is False)
     setup(core=True, core_fb=False, up=True, up_fb=True)
-    check("内置节点开 + 不允许回退 -> 拦截", sr.leak_blocked() is True)
+    check("多功能订阅开 + 不允许回退 -> 拦截", sr.leak_blocked() is True)
     setup(core=True, core_fb=True, up=True, up_fb=False)
-    check("内置节点独占 -> 不看上游开关", sr.leak_blocked() is False)
+    check("多功能订阅独占 -> 不看上游开关", sr.leak_blocked() is False)
 
     sr.RULES.clear()
     sr.RULES.update(saved)
@@ -318,7 +318,7 @@ def test_upstream_auth():
         u, pw = sr._upstream_auth(("192.168.1.2", 8080, "http"))
         check("普通上游取到账号密码", (u, pw) == ("bob", "s3cret"), "%s %s" % (u, pw))
         u2, p2 = sr._upstream_auth(("127.0.0.1", sr.CORE_HTTP_PORT, "http"))
-        check("内置节点本地端口不发认证", (u2, p2) == ("", ""), "%s %s" % (u2, p2))
+        check("多功能订阅本地端口不发认证", (u2, p2) == ("", ""), "%s %s" % (u2, p2))
         line = sr._http_auth_line("bob", "s3cret")
         expect = "Proxy-Authorization: Basic " + base64.b64encode(b"bob:s3cret").decode()
         check("HTTP Basic 认证头正确", line == expect, line)
@@ -423,7 +423,7 @@ def test_lang():
         sr.RULES.clear()
         sr.RULES.update({"core": {"enabled": False}, "upstream": {"enabled": True, "mode": "auto"},
                          "upstream_text_test": 1})
-        check("英文下 core_status_text 本地化", sr.core_status_text() == "Built-in node disabled", sr.core_status_text())
+        check("英文下 core_status_text 本地化", sr.core_status_text() == "Multi-Sub disabled", sr.core_status_text())
     finally:
         sr.LANG[0] = old
         sr.RULES.clear()
