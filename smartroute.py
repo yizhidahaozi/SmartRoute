@@ -112,6 +112,7 @@ EN = {
     "① 链接 / 订阅": "① Link / Sub",
     "粘贴": "Paste",
     "解析": "Parse",
+    "订阅节点": "Sub Nodes",
     "② 也可\n手动填": "② or fill\nmanually",
     "协议": "Protocol",
     "服务器地址": "Server",
@@ -4668,6 +4669,8 @@ def build_gui(config):
                  row=0, column=1, sticky="ew", ipady=6, padx=(0, 8))
     btn(link_row, "粘贴", command=lambda: paste_link()).grid(row=0, column=2, padx=(0, 6))
     btn(link_row, "解析", kind="accent", command=lambda: on_parse()).grid(row=0, column=3)
+    btn(link_row, "订阅节点", kind="go", command=lambda: on_pick_sub()).grid(
+        row=0, column=4, padx=(6, 0))
 
     # 手动填写
     man = ttk.Frame(node_tab)
@@ -5027,7 +5030,7 @@ def build_gui(config):
         node = collect_manual()
         if not node.get("host") and raw:
             if is_sub_url(raw):
-                set_msg("订阅要先点「解析」选一个节点，再点「启用多功能订阅」", False)
+                set_msg("订阅要先点「订阅节点」或「解析」选一个节点，再点「启用多功能订阅」", False)
                 return
             try:
                 node = parse_share_link(raw)
@@ -5050,6 +5053,26 @@ def build_gui(config):
         node_info_var.set(node_summary(node))
         set_msg("正在启动内核…")
         threading.Thread(target=lambda: _enable_thread(node), daemon=True).start()
+
+    def on_pick_sub():
+        """直接打开「选择订阅节点」页：用输入框 / 上次记住的订阅地址，省去先点「解析」"""
+        raw = link_var.get().strip()
+        c = core_cfg()
+        saved = str(c.get("sub_url") or "").strip()
+        url = raw if is_sub_url(raw) else (saved if is_sub_url(saved) else "")
+        if not url:
+            for kind, hu, _lb in hist_items():
+                if kind == "sub" and is_sub_url(hu):
+                    url = hu
+                    break
+        if not url:
+            set_msg("还没记住订阅地址：先把机场订阅地址粘到①里点一次「解析」，"
+                    "以后直接点「订阅节点」就能挑节点", False)
+            return
+        if raw != url:
+            link_var.set(url)
+        log("打开订阅节点列表：%s" % _sub_name(url), "自动")
+        on_subscribe(url)
 
     def on_subscribe(url):
         """拉订阅 → 选一个节点 → 只填进表单，不启动内核"""
