@@ -2184,12 +2184,11 @@ def _fallback_subscriptions(tries_subs=2, per_sub=3):
             continue
         n = pool_set(nodes)
         c["sub_url"] = url
-        c["link"] = c.get("link") or ""
+        c["link"] = url
         hist_push("sub", url, _sub_name(url), n)
         log("当前订阅没可用节点，改试备用订阅：%s（%d 个节点）" % (_sub_name(url), n), "自动")
         for node in nodes[:per_sub]:
             c["node"] = node
-            c["link"] = node.get("link") or ""
             if start_core(node) and test_core()[0]:
                 save_rules_quiet()
                 log("已换到备用订阅的节点：%s" % node_summary(node), "自动")
@@ -2258,7 +2257,6 @@ def switch_node(reason="", manual_index=None):
             continue
         log("切换节点：%s（%s）" % (node_summary(node), reason or "手动"), "自动")
         c["node"] = node
-        c["link"] = node.get("link") or c.get("link") or ""
         c["pool_idx"] = i
         if start_core(node):
             ok, msg = test_core()
@@ -4920,14 +4918,14 @@ def build_gui(config):
             set_msg("已取消")
             return
         node = nodes[i]
-        link = node.get("link") or ""
         fill_fields(node)
-        if link:
-            link_var.set(link)
+        # 输入框只显示订阅总地址：选中节点后不要把框里换成单节点链接，
+        # 下次点「解析」还能继续从这份订阅的节点里挑
+        link_var.set(url)
         c = core_cfg()
         c["node"] = node
-        c["link"] = link          # 存单节点链接，下次直接回填
-        c["sub_url"] = url        # 订阅地址也留着
+        c["link"] = url           # 框里显示的就是订阅地址，下次打开原样回填
+        c["sub_url"] = url        # 订阅地址也留着（定时刷新 / 自动换节点用）
         # 整份订阅的节点都存进池子：以后节点挂了能自动换，也能随时从历史里挑
         pool_set(nodes, keep_current=(node.get("host"), int(node.get("port") or 0)))
         hist_push("sub", url, _sub_name(url), len(nodes))
@@ -4939,7 +4937,7 @@ def build_gui(config):
                 % (len(nodes), node_summary(node),
                    "内核还在跑旧节点，点「启用多功能订阅」才会切换"
                    if core_running() else "点「启用多功能订阅」才会连上"), True)
-        log("已解析订阅节点：%s（订阅共 %d 个节点，已存进节点池；只解析未启用）"
+        log("已解析订阅节点：%s（订阅共 %d 个节点，已存进节点池；输入框保留订阅地址，只解析未启用）"
             % (node_summary(node), len(nodes)), "自动")
 
     def _enable_thread(node):
@@ -4993,6 +4991,7 @@ def build_gui(config):
         kind, url, _label = items[i]
         log("从历史记录里选择了：%s" % url[:70], "自动")
         if kind == "sub":
+            link_var.set(url)
             on_subscribe(url)
         else:
             link_var.set(url)
@@ -6067,6 +6066,23 @@ def main():
         log("规则读取失败，使用默认配置：%s" % e, "警告")
         RULES = {"default": "auto", "process_rules": {}, "domain_rules": [],
                  "upstream": {"mode": "auto"}}
+
+    # 旧版本解析订阅后会把输入框写成选中节点的单节点链接；
+    # 订阅用户的输入框只保留订阅总地址，这里把历史残留修正回来
+    try:
+        _cc = RULES.get("core")
+        if isinstance(_cc, dict):
+            _sub = str(_cc.get("sub_url") or "").strip()
+            _lnk = str(_cc.get("link") or "").strip()
+            if _sub and is_sub_url(_sub) and _lnk and not is_sub_url(_lnk):
+                _pool_links = {str(n.get("link") or "") for n in (_cc.get("pool") or [])
+                               if isinstance(n, dict)}
+                _node_link = str((_cc.get("node") or {}).get("link") or "")
+                if _lnk in _pool_links or (_node_link and _lnk == _node_link):
+                    _cc["link"] = _sub
+                    save_rules_quiet()
+    except Exception:
+        pass
 
     try:
         PROXY_PORT = int(RULES.get("listen", {}).get("http", "127.0.0.1:8899").split(":")[-1])
