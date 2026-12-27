@@ -2,7 +2,7 @@
 """发布打包脚本（本机与 GitHub Actions 共用，只依赖标准库）
 
 用法：
-    python package.py --tag v2.3     # 省略 --tag 时读 smartroute.py 里的 APP_VERSION
+    python package.py --tag v2.4     # 省略 --tag 时读 smartroute.py 里的 APP_VERSION
 
 前置：已经运行过 PyInstaller SmartRoute.spec，生成了 dist/SmartRoute.exe
 产出：
@@ -44,7 +44,7 @@ def app_version():
 
 def main():
     ap = argparse.ArgumentParser(description="SmartRoute 发布打包")
-    ap.add_argument("--tag", default="", help="版本标签，如 v2.3；省略则取 APP_VERSION")
+    ap.add_argument("--tag", default="", help="版本标签，如 v2.4；省略则取 APP_VERSION")
     args = ap.parse_args()
     tag = args.tag.strip() or ("v" + app_version())
     if not tag.startswith("v"):
