@@ -2776,8 +2776,7 @@ def start_core(node=None, save=True):
         cfg_path = CORE_DIR / "config.json"
         try:
             data = build_xray_config(node, http_port, socks_port)
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _write_json_atomic(cfg_path, data)
         except Exception as e:
             CORE_ERR = "节点配置生成失败：%s" % e
             log(CORE_ERR, "错误")
