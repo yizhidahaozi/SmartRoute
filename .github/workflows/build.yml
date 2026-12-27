@@ -4,8 +4,14 @@ name: Build & Package
 # 也可以在 Actions 页面手动运行：只打包，产物在本次运行的 Artifacts 里
 on:
   push:
+    branches:
+      - main
+      - fix/v2.4-stability
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
