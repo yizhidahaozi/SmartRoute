@@ -16,6 +16,7 @@ import json
 import time
 import base64
 import hashlib
+import select
 import socket
 import struct
 import threading
@@ -677,61 +678,62 @@ if IS_WIN:
     kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
     kernel32.Process32NextW.restype = wintypes.BOOL
 
-    _PID_CACHE = {}
-    _PID_LOCK = threading.Lock()
-    _CLIENT_PID_CACHE = {}          # (client_port, proxy_port) → (pid, ts)，新连接省掉一次全表扫描
+    _PID_LOCK = threading.Lock()    # 仅串行化同一进程内并发的 TCP 表扫描；不再缓存旧 PID
+
+    def _match_client_pid(rows, client_port, proxy_port, my_pid):
+        """在一组 (local_port, remote_port, pid) 里找出真正连接本地代理端口的客户端 PID。
+        必须 local_port==client_port 且 remote_port==proxy_port 同时成立（精确匹配），
+        单边匹配可能命中「别的连接凑巧占用了同一个端口」，把进程规则错套到别的进程。"""
+        for lp, rp, pid in rows:
+            if pid and pid != my_pid and lp == client_port and rp == proxy_port:
+                return pid
+        return 0
+
+    def _lookup_pid_in_tcp_table(client_port, proxy_port):
+        """读一次 Windows 扩展 TCP 表做精确匹配；返回 0 表示没找到/读取失败。"""
+        try:
+            size = DWORD(0)
+            err = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), 0, 2, 4, 0)
+            if err not in (0, 122):
+                return 0
+            buf = ctypes.create_string_buffer(size.value)
+            err = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), 0, 2, 4, 0)
+            if err != 0:
+                return 0
+            tbl = ctypes.cast(buf, ctypes.POINTER(MIB_TCPTABLE_OWNER_PID)).contents
+            if not tbl.dwNumEntries:
+                return 0
+            rows_c = ctypes.cast(
+                ctypes.addressof(tbl.table), ctypes.POINTER(MIB_TCPROW_OWNER_PID)
+            )
+            rows = []
+            for i in range(tbl.dwNumEntries):
+                row = rows_c[i]
+                rows.append((socket.ntohs(row.dwLocalPort & 0xFFFF),
+                             socket.ntohs(row.dwRemotePort & 0xFFFF),
+                             row.dwOwningPid))
+            return _match_client_pid(rows, client_port, proxy_port, os.getpid())
+        except Exception:
+            return 0
 
     def find_pid_for_client(client_port, proxy_port):
-        """用 Windows 扩展 TCP 表，按本地端口反查发起连接的进程 PID"""
+        """按「客户端本地端口 → 代理监听端口」反查发起连接的进程 PID。
+        不做跨连接的 PID 缓存：Windows 会快速复用客户端临时端口，3 秒缓存会把
+        新连接错认成上一个进程。每次都以当前 TCP 表为准，并做双端口精确匹配校验。"""
         if not IS_WIN:
             return 0
-        now = time.time()
-        with _PID_LOCK:
-            c = _CLIENT_PID_CACHE.get((client_port, proxy_port))
-            if c and now - c[1] < 3:
-                return c[0]
-        for attempt in range(2):
-            try:
-                size = DWORD(0)
-                err = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), 0, 2, 4, 0)
-                if err not in (0, 122):
-                    return 0
-                buf = ctypes.create_string_buffer(size.value)
-                err = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), 0, 2, 4, 0)
-                if err != 0:
-                    return 0
-                tbl = ctypes.cast(buf, ctypes.POINTER(MIB_TCPTABLE_OWNER_PID)).contents
-                if not tbl.dwNumEntries:
-                    return 0
-                rows = ctypes.cast(
-                    ctypes.addressof(tbl.table), ctypes.POINTER(MIB_TCPROW_OWNER_PID)
-                )
-                my_pid = os.getpid()
-                best_pid, best_score = 0, -1
-                for i in range(tbl.dwNumEntries):
-                    row = rows[i]
-                    lp = socket.ntohs(row.dwLocalPort & 0xFFFF)
-                    rp = socket.ntohs(row.dwRemotePort & 0xFFFF)
-                    pid = row.dwOwningPid
-                    if not pid or pid == my_pid:
-                        continue
-                    score = -1
-                    if lp == client_port and rp == proxy_port:
-                        score = 3
-                    elif lp == client_port:
-                        score = 2
-                    elif rp == client_port:
-                        score = 1
-                    if score > best_score:
-                        best_score, best_pid = score, pid
-                if best_pid:
-                    with _PID_LOCK:
-                        if len(_CLIENT_PID_CACHE) > 2000:
-                            _CLIENT_PID_CACHE.clear()
-                        _CLIENT_PID_CACHE[(client_port, proxy_port)] = (best_pid, time.time())
-                    return best_pid
-            except Exception:
-                return 0
+        try:
+            client_port = int(client_port)
+            proxy_port = int(proxy_port)
+        except Exception:
+            return 0
+        if not (1 <= client_port <= 65535 and 1 <= proxy_port <= 65535):
+            return 0
+        for _attempt in range(2):
+            with _PID_LOCK:
+                pid = _lookup_pid_in_tcp_table(client_port, proxy_port)
+            if pid:
+                return pid
             time.sleep(0.004)
         return 0
 
@@ -967,9 +969,10 @@ def load_state():
 
 
 def save_state(data):
+    """状态文件同样原子写入：写临时文件 → fsync → os.replace，
+    写入中断时旧文件保持完整，不会留下半截 JSON。"""
     try:
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _write_json_atomic(STATE_PATH, data)
     except Exception:
         pass
 
@@ -1004,35 +1007,46 @@ def _skip_dns_name(buf, pos):
     return pos
 
 
-def _doh_parse(resp, qtype=1):
-    """从 DNS 响应报文里取第一条 A / AAAA 记录；NXDOMAIN 或无记录返回 None"""
+def _doh_parse_all(resp, qtype=1):
+    """从 DNS 响应报文里取出全部匹配的 A / AAAA 记录（按报文顺序去重）。
+    多 A/CDN 域名只取第一条会把境外地址漏掉，导致错误直连。"""
+    ips = []
     try:
         if len(resp) < 12:
-            return None
+            return ips
         tid, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", resp[:12])
         if flags & 0x000F:          # RCODE 非 0：NXDOMAIN / SERVFAIL 等
-            return None
+            return ips
         pos = 12
         for _ in range(qd):
             pos = _skip_dns_name(resp, pos) + 4
         for _ in range(an):
             pos = _skip_dns_name(resp, pos)
             if pos + 10 > len(resp):
-                return None
+                return ips
             rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", resp[pos:pos + 10])
             pos += 10
             rdata = resp[pos:pos + rdlen]
             pos += rdlen
+            ip = None
             if rtype == 1 and qtype in (1, 255) and rdlen == 4:
-                return socket.inet_ntoa(rdata)
-            if rtype == 28 and qtype in (28, 255) and rdlen == 16:
-                return socket.inet_ntop(socket.AF_INET6, rdata)
+                ip = socket.inet_ntoa(rdata)
+            elif rtype == 28 and qtype in (28, 255) and rdlen == 16:
+                ip = socket.inet_ntop(socket.AF_INET6, rdata)
+            if ip and ip not in ips:
+                ips.append(ip)
     except Exception:
         pass
-    return None
+    return ips
 
 
-def _doh_exchange(host, qtype, cfg, timeout=3.5):
+def _doh_parse(resp, qtype=1):
+    """兼容旧接口：返回第一条 A / AAAA 记录；无记录返回 None"""
+    ips = _doh_parse_all(resp, qtype)
+    return ips[0] if ips else None
+
+
+def _doh_post(host, qtype, cfg, timeout=3.5):
     url = str(cfg.get("server") or "").strip()
     px = "http://127.0.0.1:%d" % int(globals().get("PROXY_PORT") or 8899)
     if cfg.get("via_proxy", True):
@@ -1046,7 +1060,16 @@ def _doh_exchange(host, qtype, cfg, timeout=3.5):
         "User-Agent": "SmartRoute/%s" % APP_VERSION,
     })
     with opener.open(req, timeout=timeout) as r:
-        return _doh_parse(r.read(4096), qtype)
+        return r.read(65535)
+
+
+def _doh_exchange(host, qtype, cfg, timeout=3.5):
+    return _doh_parse(_doh_post(host, qtype, cfg, timeout), qtype)
+
+
+def _doh_exchange_all(host, qtype, cfg, timeout=3.5):
+    """返回该类型全部记录（列表）；查询/解析失败抛异常，由调用方决定失败关闭。"""
+    return _doh_parse_all(_doh_post(host, qtype, cfg, timeout), qtype)
 
 
 def _doh_resolve(host, cfg=None, timeout=3.5):
@@ -1080,6 +1103,53 @@ def _doh_resolve(host, cfg=None, timeout=3.5):
     except Exception:
         _DOH_FAIL[0] = time.time() + 60      # 冷却 60 秒，期间走系统 DNS
         return None
+
+
+_ORIG_DOH_RESOLVE = _doh_resolve
+
+
+def _doh_resolve_all(host, cfg=None, timeout=3.5):
+    """经 DoH 取域名全部 A/AAAA 记录（A 在前、AAAA 在后，去重）。
+    多 A/CDN 域名只取第一条会漏掉境外地址；任何一类查询失败都返回 []
+    （安全模式下由 decide 默认按代理处理，fail-closed）。"""
+    # 测试 / 上层若替换了单值解析钩子 _doh_resolve，这里沿用该钩子保持兼容。
+    if _doh_resolve is not _ORIG_DOH_RESOLVE:
+        ip = _doh_resolve(host, cfg, timeout)
+        return [ip] if ip else []
+    cfg = cfg or dns_cfg()
+    url = str(cfg.get("server") or "").strip()
+    host = str(host or "").strip().rstrip(".")
+    if not url.startswith("https://") or not host:
+        return []
+    if time.time() < _DOH_FAIL[0]:
+        return []
+    try:
+        doh_host = urlparse(url).hostname or ""
+    except Exception:
+        return []
+    try:
+        ipaddress.ip_address(doh_host)
+    except ValueError:
+        # 不经本地代理时，DoH 服务器域名本身也不能交给系统 DNS 解析。
+        if not cfg.get("via_proxy", True):
+            return []
+        if doh_host.lower() == host.lower():
+            return []            # 避免解析 DoH 服务器自己时递归
+    ips, failed = [], 0
+    for qtype in (1, 28):
+        try:
+            got = _doh_exchange_all(host, qtype, cfg, timeout) or []
+        except Exception:
+            failed += 1
+            got = []
+        for ip in got:
+            if ip and ip not in ips:
+                ips.append(ip)
+    if failed:
+        if failed >= 2:
+            _DOH_FAIL[0] = time.time() + 60   # A/AAAA 都失败才整体冷却
+        return []                              # 记录集不完整：不能断言全部在国内
+    return ips
 
 
 # ============================================================
@@ -1134,33 +1204,90 @@ class RuleEngine:
             pass
         return False
 
-    def resolve(self, host):
+    def resolve_all(self, host):
+        """解析域名全部地址（去重）。安全模式只走 DoH，失败返回 []，绝不回退系统 DNS。"""
+        host = str(host or "")
+        if "resolve" in self.__dict__:
+            # 兼容测试/外部替换单值 resolve 的用法：沿用该单值钩子
+            ip = self.resolve(host)
+            return [ip] if ip else []
         now = time.time()
         cached = self._dns_cache.get(host)
-        if cached:
+        if cached is not None:
+            ips_c, ts = cached
             # 解析成功缓存 5 分钟；失败只缓存 1 分钟，别让偶发失败卡太久
-            ttl = 300 if cached[0] else 60
-            if now - cached[1] < ttl:
-                return cached[0]
-        ip = None
+            ttl = 300 if ips_c else 60
+            if now - ts < ttl:
+                return list(ips_c)
         dcfg = self.raw.get("dns") if isinstance(self.raw, dict) else None
         safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+        ips = []
         if safe_dns:
             # 安全 DNS 模式必须 fail-closed；DoH 不可用时不能偷偷查询系统 DNS。
-            ip = _doh_resolve(host, dcfg)
+            try:
+                ips = list(_doh_resolve_all(host, dcfg) or [])
+            except Exception:
+                ips = []
         else:
             for fam in (socket.AF_INET, socket.AF_INET6):
                 try:
                     infos = socket.getaddrinfo(host, None, fam)
-                    if infos:
-                        ip = infos[0][4][0]
-                        break
                 except Exception:
                     continue
+                for info in infos or []:
+                    try:
+                        ip = info[4][0]
+                    except (IndexError, TypeError):
+                        continue
+                    if ip and str(ip) not in ips:
+                        ips.append(str(ip))
+        ips = [x for x in ips if x]
         if len(self._dns_cache) > 2000:   # 长期运行别让缓存无限涨
             self._dns_cache.clear()
-        self._dns_cache[host] = (ip, now)
-        return ip
+        self._dns_cache[host] = (ips, now)
+        return list(ips)
+
+    def resolve(self, host):
+        ips = self.resolve_all(host)
+        return ips[0] if ips else None
+
+    def _classify_ips(self, ips):
+        """保守分类：全部有效地址都是国内/内网 → direct；任一境外 → proxy；无法确定 → None"""
+        if not ips:
+            return None
+        direct = False
+        for raw in ips:
+            try:
+                addr = ipaddress.ip_address(str(raw))
+            except ValueError:
+                return None
+            if addr.is_private or addr.is_loopback or addr.is_link_local:
+                direct = True
+                continue
+            if self.is_china_ip(str(raw)):
+                direct = True
+                continue
+            return "proxy"
+        return "direct" if direct else None
+
+    def _reason_for_ips(self, action, ips):
+        if len(ips) == 1:
+            ip = ips[0]
+            # 域名解析到的地址可能是本机/内网（比如 localhost.weixin.qq.com → 127.0.0.1），
+            # 这种必须直连，不能当境外流量送进代理
+            try:
+                addr = ipaddress.ip_address(ip)
+                if addr.is_private or addr.is_loopback or addr.is_link_local:
+                    return "内网地址（%s）" % ip
+            except ValueError:
+                pass
+            if action == "direct":
+                return "国内网站（%s）" % ip
+            return "境外网站（%s）" % ip
+        shown = "、".join(str(x) for x in ips[:3]) + (" 等" if len(ips) > 3 else "")
+        if action == "direct":
+            return "国内/内网地址（%s）" % shown
+        return "境外网站（%s）" % shown
 
     def decide(self, proc_name, host):
         """返回 (动作, 理由)。动作：direct 直连 / proxy 代理"""
@@ -1185,19 +1312,16 @@ class RuleEngine:
             return "proxy", "境外 IP"
         except ValueError:
             pass
-        ip = self.resolve(host_l)
-        if ip:
-            # 域名解析到的地址可能是本机/内网（比如 localhost.weixin.qq.com → 127.0.0.1），
-            # 这种必须直连，不能当境外流量送进代理
-            try:
-                addr = ipaddress.ip_address(ip)
-                if addr.is_private or addr.is_loopback or addr.is_link_local:
-                    return "direct", "内网地址（%s）" % ip
-            except ValueError:
-                pass
-            if self.is_china_ip(ip):
-                return "direct", "国内网站（%s）" % ip
-            return "proxy", "境外网站（%s）" % ip
+        ips = self.resolve_all(host_l)
+        action = self._classify_ips(ips)
+        if action in ("direct", "proxy"):
+            return action, self._reason_for_ips(action, ips)
+        dcfg = self.raw.get("dns") if isinstance(self.raw, dict) else None
+        safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+        if ips or safe_dns:
+            # 有记录但无法分类，或安全 DNS 下解析失败/为空：不确定就默认代理（fail-closed）
+            return "proxy", ("安全 DNS 解析失败，默认代理" if safe_dns and not ips
+                             else "解析结果无法确定归属，保守走代理")
         if host_l.endswith((".cn", ".com.cn", ".net.cn", ".org.cn", ".gov.cn", ".edu.cn")):
             return "direct", "国内域名"
         return "proxy", "智能判断：境外域名"
@@ -1603,18 +1727,75 @@ def run_health_checks():
     return [r for r in results if r]
 
 
-def _own_ports():
-    """本程序自己在监听的口。上游扫描必须绕开，
-    否则会把 1080/SOCKS5 或 8899 当成「上游」，形成自己转给自己 → 死循环断连。"""
-    ports = set()
+DEFAULT_HTTP_PORT = 8899
+DEFAULT_PAC_PORT = 8765
+DEFAULT_SOCKS_PORT = 1080
+PAC_PORT = DEFAULT_PAC_PORT
+_LISTEN_PORTS = set()
+_LISTEN_PORTS_LOCK = threading.Lock()
+
+
+def _register_listen_port(port):
     try:
-        ports.add(int(globals().get("PROXY_PORT") or 8899))
+        p = int(port)
     except Exception:
-        ports.add(8899)
-    ports.add(8765)
+        return
+    if 1 <= p <= 65535:
+        with _LISTEN_PORTS_LOCK:
+            _LISTEN_PORTS.add(p)
+
+
+def _unregister_listen_port(port):
+    try:
+        p = int(port)
+    except Exception:
+        return
+    with _LISTEN_PORTS_LOCK:
+        _LISTEN_PORTS.discard(p)
+
+
+class _ListenPortMixin:
+    """服务真正监听成功后登记端口、关闭时注销，_own_ports() 不必到处硬编码端口。"""
+    def server_activate(self):
+        super().server_activate()
+        try:
+            _register_listen_port(self.server_address[1])
+        except Exception:
+            pass
+
+    def server_close(self):
+        try:
+            _unregister_listen_port(self.server_address[1])
+        except Exception:
+            pass
+        super().server_close()
+
+
+def _own_ports():
+    """本程序自己的监听端口集合：统一取实际监听的服务地址 + 已登记端口 + 配置端口。
+    上游扫描和自回环防护必须绕开这些端口，否则会把自己当上游形成死循环。"""
+    ports = set()
+    with _LISTEN_PORTS_LOCK:
+        ports.update(_LISTEN_PORTS)
+    for name in ("PROXY_SERVER", "PAC_SERVER", "SOCKS_SERVER"):
+        srv = globals().get(name)
+        addr = getattr(srv, "server_address", None) if srv is not None else None
+        if isinstance(addr, (tuple, list)) and len(addr) >= 2:
+            try:
+                ports.add(int(addr[1]))
+            except Exception:
+                pass
+    try:
+        ports.add(int(globals().get("PROXY_PORT") or DEFAULT_HTTP_PORT))
+    except Exception:
+        ports.add(DEFAULT_HTTP_PORT)
+    try:
+        ports.add(int(globals().get("PAC_PORT") or DEFAULT_PAC_PORT))
+    except Exception:
+        ports.add(DEFAULT_PAC_PORT)
     if globals().get("SOCKS_SERVER") is not None:
         try:
-            ports.add(int(globals().get("SOCKS_PORT") or 1080))
+            ports.add(int(globals().get("SOCKS_PORT") or DEFAULT_SOCKS_PORT))
         except Exception:
             pass
     return ports
@@ -1625,6 +1806,50 @@ def _is_self(host, port):
         return str(host) in ("127.0.0.1", "localhost", "::1") and int(port) in _own_ports()
     except Exception:
         return False
+
+
+def _self_loop_blocked(host, port):
+    """目标是不是「本程序自己的监听端口 + 本机回环地址」。
+
+    请求经本机回环转发回自己的监听端口，会再被同一个代理入口处理一次：
+    HTTP 代理会把同一条请求递归转发给自己，每转一次多一条连接/线程，直到资源耗尽。
+    只有「自己的端口」且「目标是回环」才拦；外网主机上的同名端口照常放行。"""
+    try:
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return False
+    if port_i not in _own_ports():
+        return False
+    h = str(host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    if h in ("localhost", "ip6-localhost") or h.endswith(".localhost"):
+        return True
+    try:
+        if ipaddress.ip_address(h).is_loopback:
+            return True
+    except ValueError:
+        pass
+    # 域名：按当前 DNS 配置解析后再判断，避免「域名指向 127.0.0.1」绕过；
+    # 安全 DNS 模式下走 RULES_ENGINE（DoH），不会因为这次判断泄漏系统 DNS 查询。
+    dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+    if isinstance(dcfg, dict) and dcfg.get("safe"):
+        try:
+            ip = RULES_ENGINE.resolve(h) if RULES_ENGINE is not None else None
+            return bool(ip) and ipaddress.ip_address(ip).is_loopback
+        except Exception:
+            return False
+    try:
+        infos = socket.getaddrinfo(h, None, 0, socket.SOCK_STREAM)
+    except Exception:
+        return False
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(info[4][0]))
+        except (ValueError, IndexError, TypeError):
+            continue
+    return bool(addrs) and all(a.is_loopback for a in addrs)
 
 
 def up_cfg():
@@ -1906,6 +2131,9 @@ CORE_SOCKS_PORT = 20808
 CORE_DIR = BASE / "核心"
 _CORE_PROC = None
 _CORE_LOCK = threading.Lock()
+# 节点切换互斥（独立于内核启停锁）：看护线程 / 启动线程 / GUI 手动切换共用。
+# 不可重入：持有期间再次切换会被直接跳过，杜绝递归切换。
+_NODE_SWITCH_LOCK = threading.Lock()
 _CORE_EXE = None
 CORE_ERR = ""
 CORE_ERR_HINT = []
@@ -2525,7 +2753,20 @@ def _precheck_nodes(nodes, timeout=1.6):
 
 def switch_node(reason="", manual_index=None):
     """换到节点池里的下一个节点（manual_index 指定则直接切到那个）。
-    依次试，第一个能真正出网的才算成功。"""
+    整段流程（候选预检 / 启动内核 / 真实测试 / 失败回滚）都在 _NODE_SWITCH_LOCK 下：
+    看护线程、启动线程、GUI 手动切换共用同一把锁；拿不到锁立刻跳过，不排队。
+    锁不可重入：持有锁时再次调用 switch_node 直接返回 False，不会递归切换。"""
+    if not _NODE_SWITCH_LOCK.acquire(blocking=False):
+        log("已有节点切换/测试在进行，跳过本次切换（%s）" % (reason or "自动"), "自动")
+        return False
+    try:
+        return _switch_node_locked(reason=reason, manual_index=manual_index)
+    finally:
+        _NODE_SWITCH_LOCK.release()
+
+
+def _switch_node_locked(reason="", manual_index=None):
+    """调用方必须已持有 _NODE_SWITCH_LOCK；依次试节点，第一个能真正出网的才算成功。"""
     c = core_cfg()
     pool = pool_nodes()
     if not pool:
@@ -4071,32 +4312,131 @@ def _connect_direct(host, port, timeout=6):
     return socket.create_connection((target, int(port)), timeout=timeout)
 
 
-def _pump(a, b):
-    TRAFFIC["conn"] += 1
+PUMP_IDLE_TIMEOUT = 1800.0      # 长连接整体空闲上限：30 分钟（SSH / WebSocket / 长轮询）
+PUMP_HALF_CLOSE_GRACE = 8.0     # 单向异常后留给另一方向排空在途数据的时间（5～10 秒）
+PUMP_POLL = 0.5                 # 最长多久醒来检查一次空闲/宽限期
+
+
+def _apply_keepalive(sock):
+    """两端开启 TCP KeepAlive：长时间无数据也能发现死链，不靠缩短空闲超时。"""
     try:
-        def copy(src, dst, key):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except Exception:
+        return
+    if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        try:
+            # Windows: (开关, 空闲 120 秒开始探测, 探测间隔 30 秒)
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 120000, 30000))
+            return
+        except Exception:
+            pass
+    for opt, val in (("TCP_KEEPIDLE", 120), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 6)):
+        if hasattr(socket, opt):
             try:
-                src.settimeout(300)
-                while True:
-                    data = src.recv(65536)
-                    if not data:
-                        break
-                    TRAFFIC[key] += len(data)
-                    dst.sendall(data)
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+            except Exception:
+                pass
+
+
+def _pump(a, b, count_conn=True):
+    """双向转发 TCP 隧道，直到双方都 EOF / 整体空闲超时 / 异常。
+
+    - 任一方向有数据都会刷新整体空闲计时；空闲上限 PUMP_IDLE_TIMEOUT（默认 30 分钟），
+      不会像以前那样 300 秒就掐断空闲的 SSH / WebSocket / 长轮询。
+    - 单向正常 EOF：只对另一方向 shutdown(SHUT_WR) 传 FIN，另一方向继续照常传输（半关闭），
+      不因一端 EOF 立即关闭另一端，长单向传输（SSH 会话、WS 推送）不会被截断。
+    - 单向异常/发送失败：另一方向获得 PUMP_HALF_CLOSE_GRACE 秒排空在途数据，随后关闭双端。
+    - 无论正常结束、超时还是异常，finally 都会关闭两端 socket 并回收两个转发线程。
+    """
+    if count_conn:
+        TRAFFIC["conn"] += 1
+    _apply_keepalive(a)
+    _apply_keepalive(b)
+    for s in (a, b):
+        try:
+            s.settimeout(None)      # 用 select 等可读，避免共享超时导致 sendall 误超时
+        except Exception:
+            pass
+    socks = (a, b)
+    act = {"last": time.monotonic(), "deadline": None, "closed": False}
+    act_lock = threading.Lock()
+
+    def _force_close():
+        with act_lock:
+            if act["closed"]:
+                return
+            act["closed"] = True
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
             try:
-                dst.shutdown(socket.SHUT_WR)
+                s.close()
             except Exception:
                 pass
-        t1 = threading.Thread(target=copy, args=(a, b, "up"), daemon=True)
-        t2 = threading.Thread(target=copy, args=(b, a, "down"), daemon=True)
+
+    def _mark_error():
+        with act_lock:
+            if act["deadline"] is None:
+                act["deadline"] = time.monotonic() + PUMP_HALF_CLOSE_GRACE
+
+    def copy(src, dst, key):
+        while True:
+            now = time.monotonic()
+            with act_lock:
+                if act["closed"]:
+                    return
+                deadline = act["deadline"]
+                last = act["last"]
+            if deadline is not None:
+                rem = deadline - now
+            else:
+                rem = last + PUMP_IDLE_TIMEOUT - now
+            if rem <= 0:
+                _force_close()
+                return
+            try:
+                readable, _, _ = select.select([src], [], [], min(PUMP_POLL, rem))
+            except Exception:
+                _mark_error()
+                return
+            if not readable:
+                continue
+            try:
+                data = src.recv(65536)
+            except socket.timeout:
+                continue
+            except Exception:
+                _mark_error()
+                return
+            if not data:
+                # 正常 EOF：把 FIN 传给对端，另一方向继续工作（半关闭）
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+                return
+            with act_lock:
+                act["last"] = time.monotonic()
+            TRAFFIC[key] += len(data)
+            try:
+                dst.sendall(data)
+            except Exception:
+                _mark_error()
+                return
+
+    t1 = threading.Thread(target=copy, args=(a, b, "up"), daemon=True)
+    t2 = threading.Thread(target=copy, args=(b, a, "down"), daemon=True)
+    try:
         t1.start()
         t2.start()
         t1.join()
         t2.join()
     finally:
-        TRAFFIC["conn"] -= 1
+        _force_close()
+        if count_conn:
+            TRAFFIC["conn"] -= 1
 
 
 STATS = {"total": 0, "direct": 0, "proxy": 0, "start": time.time()}
@@ -4133,9 +4473,10 @@ def _recv_exact(sock, n):
     return buf
 
 
-class Socks5Server(socketserver.ThreadingTCPServer):
+class Socks5Server(_ListenPortMixin, socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 
 class Socks5Handler(socketserver.BaseRequestHandler):
@@ -4189,6 +4530,10 @@ class Socks5Handler(socketserver.BaseRequestHandler):
             if pb is None:
                 return
             port = struct.unpack(">H", pb)[0]
+            if _self_loop_blocked(host, port):
+                log("已拦截 SOCKS5 转发到自身端口 %s:%d 的请求（防止代理递归回环）" % (host, port), "警告")
+                self._reply(2)            # 0x02: connection not allowed by ruleset
+                return
 
             try:
                 pid = find_pid_for_client(self.client_address[1], SOCKS_PORT)
@@ -4349,9 +4694,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _deny(self, code, why):
         """拦下来直接告诉客户端，不偷偷直连"""
+        self.close_connection = True
         try:
             body = ("SmartRoute 请求被拒绝：%s\n" % why).encode("utf-8")
-            reason = {400: "Bad Request", 417: "Expectation Failed",
+            reason = {400: "Bad Request", 403: "Forbidden", 417: "Expectation Failed",
                       502: "Bad Gateway", 503: "Service Unavailable"}.get(code, "Proxy Error")
             head = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
                     "Content-Length: %d\r\nConnection: close\r\n\r\n"
@@ -4362,6 +4708,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         host, port = _parse_host_port(self.path, 443)
+        if _self_loop_blocked(host, port):
+            log("已拦截转发到自身端口 %s:%d 的请求（防止代理递归回环）" % (host, port), "警告")
+            self._deny(403, "拒绝转发到本程序自己的监听端口")
+            return
         proc = self._client_proc()
         action, reason = RULES_ENGINE.decide(proc, host)
         label = "直连" if action == "direct" else "代理"
@@ -4426,12 +4776,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         is_chunked = str(self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
+        # 明文 ws://（以及其它 HTTP Upgrade 协议）：Upgrade / Connection 不能当普通逐跳头删掉，
+        # 必须原样带给目标；收到 101 后切双向隧道，否则 WebSocket 握手会失败。
+        upgrade_values = _header_values(self.headers, "Upgrade")
+        upgrade_proto = ", ".join(str(v).strip() for v in upgrade_values if str(v).strip())
+        is_upgrade = bool(upgrade_proto) and self.command == "GET"
         raw_url = self.path
         parsed = urlparse(raw_url)
-        if parsed.hostname:
-            host, port = parsed.hostname, parsed.port or 80
-        else:
-            host, port = _parse_host_port(self.headers.get("Host", ""), 80)
+        try:
+            if parsed.hostname:
+                host, port = parsed.hostname, parsed.port or 80
+            else:
+                host, port = _parse_host_port(self.headers.get("Host", ""), 80)
+        except ValueError:
+            self._deny(400, "目标地址或端口无效")
+            return
+        if _self_loop_blocked(host, port):
+            log("已拦截转发到自身端口 %s:%d 的请求（防止代理递归回环）" % (host, port), "警告")
+            self._deny(403, "拒绝转发到本程序自己的监听端口")
+            return
         try:
             host_ip = ipaddress.ip_address(host)
             authority_host = "[%s]" % host if host_ip.version == 6 else host
@@ -4455,6 +4818,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             log("暂无可用上游，自动改用直连", "自动")
         target = None
         TRAFFIC["conn"] += 1
+        counted = True
         try:
             if use_up and str(up[2]).lower() == "socks":
                 # SOCKS5 提供的是到目标站点的隧道，HTTP 请求必须使用 origin-form。
@@ -4489,12 +4853,43 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     lines.append("%s: %s" % (k, v))
             if proxy_auth:
                 lines.append(proxy_auth)
-            if body and not is_chunked:
+            if is_chunked:
+                pass          # 原样转发客户端的 chunked framing（Transfer-Encoding 头已保留）
+            elif body or self.command in ("POST", "PUT", "PATCH") or _header_values(self.headers, "Content-Length"):
                 lines.append("Content-Length: %d" % len(body))
-            lines.append("Connection: close")
+            if is_upgrade:
+                lines.append("Connection: Upgrade")
+                lines.append("Upgrade: %s" % upgrade_proto)
+            else:
+                lines.append("Connection: close")
             payload = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1", "ignore") + body
             TRAFFIC["up"] += len(payload)
             target.sendall(payload)
+            if is_upgrade:
+                # 先读目标响应头：101 才切换为双向隧道，其它状态码按普通响应转发
+                target.settimeout(20)
+                head_buf = bytearray()
+                while b"\r\n\r\n" not in head_buf and len(head_buf) < 65536:
+                    chunk = target.recv(4096)
+                    if not chunk:
+                        break
+                    head_buf.extend(chunk)
+                if not head_buf:
+                    raise RuntimeError("Upgrade 请求没有收到目标响应")
+                TRAFFIC["down"] += len(head_buf)
+                self.connection.sendall(bytes(head_buf))
+                first_line = bytes(head_buf).split(b"\r\n", 1)[0]
+                parts = first_line.split()
+                try:
+                    status = int(parts[1]) if len(parts) > 1 else 0
+                except ValueError:
+                    status = 0
+                if status == 101:
+                    # 协议已切换：双向原始字节流直到双方 EOF / 空闲超时（_pump 自己计数）
+                    TRAFFIC["conn"] -= 1
+                    counted = False
+                    _pump(self.connection, target)
+                    return
             while True:
                 data = target.recv(65536)
                 if not data:
@@ -4508,7 +4903,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             else:
                 log("请求 %s 失败：%s" % (host, e), "警告")
         finally:
-            TRAFFIC["conn"] -= 1
+            if counted:
+                TRAFFIC["conn"] -= 1
             try:
                 if target:
                     target.close()
@@ -4519,14 +4915,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = do_PATCH = _plain_http
 
 
-class ProxyServer(ThreadingHTTPServer):
+class ProxyServer(_ListenPortMixin, ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 
-class PACServer(ThreadingHTTPServer):
+class PACServer(_ListenPortMixin, ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
 
 class PACHandler(BaseHTTPRequestHandler):
@@ -5814,16 +6212,24 @@ def build_gui(config):
         if err:
             set_msg(err, False)
             return
-        c = core_cfg()
-        c["node"] = node
-        c["enabled"] = True
-        if raw and not is_sub_url(raw):
-            c["link"] = raw          # 存下链接，下次打开直接回填
-            hist_push("link", raw, node_summary(node))
-        save_rules()
-        node_info_var.set(node_summary(node))
-        set_msg("正在启动内核…")
-        threading.Thread(target=lambda: _enable_thread(node), daemon=True).start()
+        # 与看护线程自动换节点共用 _NODE_SWITCH_LOCK：拿不到说明正在切换/测试，提示后跳过，不排队
+        if not _NODE_SWITCH_LOCK.acquire(blocking=False):
+            set_msg("正在切换或测试节点，请稍后再点「启用多功能订阅」", False)
+            return
+        try:
+            c = core_cfg()
+            c["node"] = node
+            c["enabled"] = True
+            if raw and not is_sub_url(raw):
+                c["link"] = raw          # 存下链接，下次打开直接回填
+                hist_push("link", raw, node_summary(node))
+            save_rules()
+            node_info_var.set(node_summary(node))
+            set_msg("正在启动内核…")
+            threading.Thread(target=lambda: _enable_thread(node), daemon=True).start()
+        except Exception:
+            _NODE_SWITCH_LOCK.release()
+            raise
 
     def on_pick_sub():
         """打开「选择订阅节点」页：优先用本地缓存的节点池（秒开，不联网）；
@@ -5924,7 +6330,14 @@ def build_gui(config):
         _sub_pick_show(url, nodes, note="刚从订阅拉取，已存到本地")
 
     def _enable_thread(node):
-        ok = start_core(node)
+        # 调用方 on_enable 已持有 _NODE_SWITCH_LOCK；内核启动结束后释放，期间看护线程自动换节点会跳过
+        try:
+            ok = start_core(node)
+        finally:
+            try:
+                _NODE_SWITCH_LOCK.release()
+            except RuntimeError:
+                pass
         root.after(0, lambda: _enable_done(ok))
 
     def _enable_done(ok):
@@ -5938,14 +6351,20 @@ def build_gui(config):
             set_msg(msg + "（可以再点一次「启用多功能订阅」重试）", False)
 
     def on_disable():
-        c = core_cfg()
-        c["enabled"] = False
-        stop_core()
-        save_rules()
-        set_node_state()
-        refresh_up()
-        set_msg("")
-        log("多功能订阅已停用，当前出口：%s" % upstream_text(), "自动")
+        if not _NODE_SWITCH_LOCK.acquire(blocking=False):
+            set_msg("正在切换或测试节点，请稍后再停用", False)
+            return
+        try:
+            c = core_cfg()
+            c["enabled"] = False
+            stop_core()
+            save_rules()
+            set_node_state()
+            refresh_up()
+            set_msg("")
+            log("多功能订阅已停用，当前出口：%s" % upstream_text(), "自动")
+        finally:
+            _NODE_SWITCH_LOCK.release()
 
     def on_test():
         if not core_running():
@@ -7534,9 +7953,9 @@ def main():
     try:
         if PROXY_SERVER is None:
             raise RuntimeError("本地 HTTP 分流服务未成功监听，拒绝接管系统代理")
-        PAC_SERVER = PACServer(("127.0.0.1", 8765), PACHandler)
+        PAC_SERVER = PACServer(("127.0.0.1", PAC_PORT), PACHandler)
         threading.Thread(target=PAC_SERVER.serve_forever, daemon=True).start()
-        OLD_PROXY = set_system_proxy("http://127.0.0.1:8765/proxy.pac")
+        OLD_PROXY = set_system_proxy("http://127.0.0.1:%d/proxy.pac" % PAC_PORT)
         TAKEN["on"] = True
         log("系统代理已接管：PAC + 静态代理 127.0.0.1:%d（浏览器和其它程序都生效）"
             % PROXY_PORT, "自动")

@@ -23,6 +23,21 @@ for _stream in (sys.stdout, sys.stderr):
 
 import smartroute as sr
 
+# 自测只在临时目录里读写配置/日志/备份/状态，绝不覆盖仓库（或用户）目录下的真实文件。
+import atexit
+import shutil
+import tempfile
+
+_TEST_SANDBOX = Path(tempfile.mkdtemp(prefix="smartroute_tests_"))
+sr.RULES_PATH = _TEST_SANDBOX / "rules.json"
+sr.LOG_DIR = _TEST_SANDBOX / "日志"
+sr.LOG_PATH = sr.LOG_DIR / "router.log"
+sr.BACKUP_DIR = _TEST_SANDBOX / "备份"
+sr.CORE_DIR = _TEST_SANDBOX / "核心"
+sr.PROXY_BACKUP_PATH = _TEST_SANDBOX / ".smartroute_proxy_backup.json"
+sr.STATE_PATH = _TEST_SANDBOX / "smartroute_state.json"
+atexit.register(shutil.rmtree, str(_TEST_SANDBOX), True)
+
 PASS, FAIL = [], []
 
 
@@ -1213,6 +1228,831 @@ def test_smart_download():
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
+def test_self_loop_guard_and_empty_body_length():
+    print("== 防代理自回环 + 空请求体 Content-Length ==")
+    import io
+    import time as _time
+    from email.message import Message
+
+    saved_port = sr.PROXY_PORT
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.PROXY_PORT = 8899
+        sr.RULES.clear()
+        sr.RULES.update({"core": {"enabled": False}, "dns": {"safe": False}})
+
+        check("回环 IP + 自身 HTTP 端口 → 拦截", sr._self_loop_blocked("127.0.0.1", 8899))
+        check("localhost + 自身 PAC 端口 → 拦截", sr._self_loop_blocked("localhost", 8765))
+        check("IPv6 回环 + 自身 HTTP 端口 → 拦截", sr._self_loop_blocked("::1", 8899))
+        check("外网 IP 同端口 → 放行", not sr._self_loop_blocked("1.1.1.1", 8899))
+        check("外网域名 + 普通端口 → 放行", not sr._self_loop_blocked("example.com", 443))
+
+        # 真实起一个代理端口：origin-form 访问自己必须 403，而不是递归转发给自己
+        srv = sr.ProxyServer(("127.0.0.1", 0), sr.ProxyHandler)
+        port = srv.server_address[1]
+        sr.PROXY_PORT = port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        before = threading.active_count()
+        c = socket.create_connection(("127.0.0.1", port), timeout=3)
+        c.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n" % port)
+        resp = b""
+        c.settimeout(3)
+        try:
+            while True:
+                part = c.recv(4096)
+                if not part:
+                    break
+                resp += part
+        except Exception:
+            pass
+        c.close()
+        _time.sleep(0.3)
+        after = threading.active_count()
+        srv.shutdown()
+        srv.server_close()
+        sr.PROXY_PORT = 8899
+        check("访问自身端口返回 403 而不是递归回环",
+              resp.startswith(b"HTTP/1.1 403")
+              and "拒绝转发到本程序自己的监听端口".encode("utf-8") in resp,
+              repr(resp[:80]))
+        check("单次自回环请求不会制造线程爆炸", after - before <= 3,
+              "%d → %d" % (before, after))
+
+        # 空 body 的 POST 也要带 Content-Length: 0，否则部分上游/源站回 411
+        class _T:
+            def __init__(self):
+                self.sent = b""
+                self.reads = [b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b""]
+
+            def sendall(self, data):
+                self.sent += data
+
+            def recv(self, n):
+                return self.reads.pop(0) if self.reads else b""
+
+            def close(self):
+                pass
+
+        class _C:
+            def sendall(self, data):
+                pass
+
+        saved = (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
+                 sr.RULES_ENGINE, sr._connect_upstream)
+        try:
+            t = _T()
+            sr.get_upstream = lambda: ("127.0.0.1", 8080, "socks")
+            sr.leak_blocked = lambda: False
+            sr._connect_upstream = lambda up, host, port: t
+            sr.RULES_ENGINE = type("_Eng", (), {"decide": lambda self, p, h: ("proxy", "test")})()
+            h = sr.ProxyHandler.__new__(sr.ProxyHandler)
+            h.headers = Message()
+            h.headers["Host"] = "example.com"
+            h.headers["Content-Length"] = "0"
+            h.path = "http://example.com/api"
+            h.command = "POST"
+            h.rfile = io.BytesIO(b"")
+            h.client_address = ("127.0.0.1", 12399)
+            h.connection = _C()
+            h.close_connection = False
+            h._client_proc = lambda: "test.exe"
+            h._plain_http()
+            wire = t.sent.decode("iso-8859-1", "ignore")
+            check("空 body 的 POST 仍转发 Content-Length: 0",
+                  "Content-Length: 0\r\n" in wire, wire[:200])
+        finally:
+            (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
+             sr.RULES_ENGINE, sr._connect_upstream) = saved
+    finally:
+        sr.PROXY_PORT = saved_port
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+
+
+def test_node_switch_mutex():
+    print("== 节点切换互斥锁 ==")
+    import time as _time
+    lock = getattr(sr, "_NODE_SWITCH_LOCK", None)
+    check("提供独立的 _NODE_SWITCH_LOCK", lock is not None)
+    if lock is not None:
+        check("节点切换锁与 _CORE_LOCK 不是同一把锁", lock is not sr._CORE_LOCK)
+        check("节点切换锁不可重入（Lock，不是 RLock）",
+              type(lock) is type(threading.Lock()))
+
+    names = ("core_cfg", "pool_nodes", "_precheck_nodes", "_current_key",
+             "core_running", "start_core", "test_core", "stop_core",
+             "_fallback_subscriptions", "save_rules_quiet", "notify_ui", "log")
+    saved = {n: getattr(sr, n) for n in names}
+    c = {"node": {"host": "n0.example", "port": 443, "proto": "vmess"},
+         "pool_idx": 0, "enabled": True,
+         "pool": [{"host": "n1.example", "port": 443, "proto": "vmess"},
+                  {"host": "n2.example", "port": 443, "proto": "vmess"}],
+         "pool_url": "", "last_fetch": 0, "sub_url": "", "link": ""}
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+    try:
+        sr.core_cfg = lambda: c
+        sr.pool_nodes = lambda: list(c["pool"])
+        sr._precheck_nodes = lambda nodes: [True] * len(nodes)
+        sr._current_key = lambda: None
+        sr.core_running = lambda: True
+
+        def start(node):
+            calls.append(node.get("host"))
+            entered.set()
+            release.wait(2)
+            return True
+        sr.start_core = start
+        sr.test_core = lambda: (True, "ok")
+        sr.stop_core = lambda: None
+        sr._fallback_subscriptions = lambda: False
+        sr.save_rules_quiet = lambda: None
+        sr.notify_ui = lambda: None
+        sr.log = lambda *a, **k: None
+
+        res_a = []
+
+        def run_a():
+            res_a.append(sr.switch_node("并发A", manual_index=1))
+        ta = threading.Thread(target=run_a)
+        ta.start()
+        entered.wait(2)
+        t0 = _time.monotonic()
+        res_b = sr.switch_node("并发B", manual_index=0)
+        dt = _time.monotonic() - t0
+        check("持锁切换期间另一线程调用立即跳过、不排队（不同时执行两个切换）",
+              res_b is False and dt < 0.5 and calls == ["n2.example"],
+              "res=%s dt=%.3f calls=%s" % (res_b, dt, calls))
+        release.set()
+        ta.join(3)
+        check("持锁线程正常完成切换",
+              res_a == [True] and c["node"].get("host") == "n2.example"
+              and c["pool_idx"] == 1 and calls == ["n2.example"],
+              "res=%s node=%s idx=%s calls=%s" % (res_a, c["node"], c["pool_idx"], calls))
+
+        # 上一次结束后锁已释放，可继续切换
+        ok = sr.switch_node("串行切换", manual_index=0)
+        check("前一次切换结束后锁已释放，后续切换可执行",
+              ok is True and c["node"].get("host") == "n1.example" and calls[-1] == "n1.example",
+              "ok=%s node=%s calls=%s" % (ok, c["node"].get("host"), calls))
+
+        # 锁被占用时（哪怕同线程）再次 switch_node：直接跳过、不死锁、不递归
+        if lock is not None:
+            got = lock.acquire(blocking=False)
+            t1 = _time.monotonic()
+            rec = sr.switch_node("递归切换")
+            dt2 = _time.monotonic() - t1
+            if got:
+                lock.release()
+            check("持锁时再次调用 switch_node 直接返回 False（不递归、不阻塞）",
+                  got and rec is False and dt2 < 0.3, "got=%s rec=%s dt=%.3f" % (got, rec, dt2))
+
+        # 切换全部失败回滚也要在锁内完成，结束后锁仍能正常释放
+        calls[:] = []
+
+        def start_fail(node):
+            calls.append(node.get("host"))
+            return True
+        sr.start_core = start_fail
+        sr.test_core = lambda: (False, "node rejected")
+        sr._current_key = lambda: ("n2.example", 443)
+        c["node"] = {"host": "orig.example", "port": 443, "proto": "vmess"}
+        c["pool_idx"] = 0
+        ok_fail = sr.switch_node("全部失败", manual_index=1)
+        if lock is not None:
+            released = lock.acquire(blocking=False)
+            if released:
+                lock.release()
+        else:
+            released = True
+        check("候选全部失败时回滚原节点并释放锁",
+              ok_fail is False and c["node"].get("host") == "orig.example" and released,
+              "ok=%s node=%s released=%s calls=%s" % (ok_fail, c["node"].get("host"), released, calls))
+    finally:
+        if lock is not None:
+            try:
+                if lock.locked():
+                    lock.release()
+            except Exception:
+                pass
+        for n, v in saved.items():
+            setattr(sr, n, v)
+
+def test_doh_multi_record_and_conservative_split():
+    print("== DoH 多记录与保守分流 ==")
+    import time as _time
+    q = sr._doh_build_query("multi.example", 1)
+    ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("180.101.50.242")
+           + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("8.8.8.8")
+           + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("180.101.50.242"))
+    resp = struct.pack(">HHHHHH", 0, 0x8180, 1, 3, 0, 0) + q[12:] + ans
+    all_ips = sr._doh_parse_all(resp, 1)
+    check("_doh_parse_all 返回全部去重后的 A 记录",
+          all_ips == ["180.101.50.242", "8.8.8.8"], str(all_ips))
+    check("_doh_parse 保持旧接口返回第一条",
+          sr._doh_parse(resp, 1) == "180.101.50.242", str(sr._doh_parse(resp, 1)))
+
+    q6 = sr._doh_build_query("multi.example", 28)
+    ans6 = (b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2400:3200::1")
+            + b"\xc0\x0c" + struct.pack(">HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2606:4700::1"))
+    resp6 = struct.pack(">HHHHHH", 0, 0x8180, 1, 2, 0, 0) + q6[12:] + ans6
+    check("_doh_parse_all 返回多条 AAAA 记录",
+          sr._doh_parse_all(resp6, 28) == ["2400:3200::1", "2606:4700::1"],
+          str(sr._doh_parse_all(resp6, 28)))
+
+    saved_ex_all, saved_fail = sr._doh_exchange_all, sr._DOH_FAIL[0]
+    try:
+        calls = []
+        fake = {1: ["180.101.50.242"], 28: ["2400:3200::1"]}
+        sr._DOH_FAIL[0] = 0
+        sr._doh_exchange_all = lambda host, qtype, cfg, timeout=3.5: (calls.append(qtype) or fake[qtype])
+        cfg = {"server": "https://1.1.1.1/dns-query", "via_proxy": False}
+        got = sr._doh_resolve_all("both.example", cfg)
+        check("_doh_resolve_all 同时查询 A/AAAA 并合并结果",
+              got == ["180.101.50.242", "2400:3200::1"] and calls == [1, 28],
+              "%s %s" % (got, calls))
+
+        def flaky(host, qtype, cfg, timeout=3.5):
+            if qtype == 28:
+                raise RuntimeError("AAAA failed")
+            return ["180.101.50.242"]
+        sr._doh_exchange_all = flaky
+        check("任一类型 DoH 查询失败时返回空（记录集不完整→保守代理）",
+              sr._doh_resolve_all("half.example", cfg) == [])
+
+        def both_fail(host, qtype, cfg, timeout=3.5):
+            raise RuntimeError("doh down")
+        sr._DOH_FAIL[0] = 0
+        sr._doh_exchange_all = both_fail
+        check("A/AAAA 都失败返回空并进入冷却",
+              sr._doh_resolve_all("down.example", cfg) == [] and sr._DOH_FAIL[0] > _time.time())
+        calls2 = []
+        sr._doh_exchange_all = lambda *a, **k: (calls2.append(a) or [])
+        sr._doh_resolve_all("cool.example", cfg)
+        check("DoH 冷却期内不发起查询", not calls2, str(calls2))
+    finally:
+        sr._doh_exchange_all, sr._DOH_FAIL[0] = saved_ex_all, saved_fail
+
+    saved_res_all = sr._doh_resolve_all
+    try:
+        rules = {"process_rules": {}, "domain_rules": [], "dns": {"safe": True}}
+
+        def decide_for(ips, host="cdn.example", rules_=None):
+            sr._doh_resolve_all = lambda h, cfg=None, timeout=3.5: list(ips)
+            eng = sr.RuleEngine(rules_ or rules)
+            return eng.decide("chrome.exe", host)
+
+        a, why = decide_for(["180.101.50.242", "114.114.114.114"])
+        check("全部 A 记录都是国内地址 → 直连", a == "direct", "%s %s" % (a, why))
+        a, why = decide_for(["180.101.50.242", "8.8.8.8"])
+        check("多记录中任意一条属于境外 → 代理", a == "proxy", "%s %s" % (a, why))
+        a, why = decide_for(["2400:3200::1", "2606:4700::1"])
+        check("AAAA 含境外地址 → 代理", a == "proxy", "%s %s" % (a, why))
+        a, why = decide_for(["2400:3200::1", "2408:8000::1"])
+        check("AAAA 全部为国内地址 → 直连", a == "direct", "%s %s" % (a, why))
+        a, why = decide_for([])
+        check("安全 DNS 解析为空/失败 → 默认代理", a == "proxy", "%s %s" % (a, why))
+        a, why = decide_for([], host="www.gov.cn")
+        check("安全 DNS 解析失败时 .cn 也不回退直连", a == "proxy", "%s %s" % (a, why))
+        a, why = decide_for(["not-an-ip"])
+        check("无法分类的记录 → 保守代理", a == "proxy", "%s %s" % (a, why))
+
+        rules_rule = {"process_rules": {}, "dns": {"safe": True},
+                      "domain_rules": [{"suffix": "cdn.example", "action": "direct"}]}
+
+        def forbidden_resolve(*a, **k):
+            raise AssertionError("domain rule must short-circuit DNS")
+        sr._doh_resolve_all = forbidden_resolve
+        eng_rule = sr.RuleEngine(rules_rule)
+        a, why = eng_rule.decide("chrome.exe", "cdn.example")
+        check("显式域名规则优先于多记录判定（且不触发解析）",
+              a == "direct" and "域名规则" in why, "%s %s" % (a, why))
+    finally:
+        sr._doh_resolve_all = saved_res_all
+
+    saved_gai = sr.socket.getaddrinfo
+    try:
+        def gai_mixed(host, port, fam=0, *a, **k):
+            if fam == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("180.101.50.242", 0)),
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 0))]
+            return []
+        sr.socket.getaddrinfo = gai_mixed
+        eng = sr.RuleEngine({"process_rules": {}, "domain_rules": []})
+        a, why = eng.decide("chrome.exe", "mixed.example")
+        check("非安全 DNS 多 A 记录含境外地址 → 代理", a == "proxy", "%s %s" % (a, why))
+
+        def gai_cn(host, port, fam=0, *a, **k):
+            if fam == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("180.101.50.242", 0)),
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("180.101.50.241", 0))]
+            return []
+        sr.socket.getaddrinfo = gai_cn
+        eng2 = sr.RuleEngine({"process_rules": {}, "domain_rules": []})
+        a, why = eng2.decide("chrome.exe", "cn-cdn.example")
+        check("非安全 DNS 多 A 记录全部国内 → 直连", a == "direct", "%s %s" % (a, why))
+    finally:
+        sr.socket.getaddrinfo = saved_gai
+
+
+def test_safe_dns_no_leak():
+    print("== 安全 DNS 不泄漏系统 DNS ==")
+    saved_gai = sr.socket.getaddrinfo
+    saved_res_all = getattr(sr, "_doh_resolve_all", None)
+    saved_res_one = getattr(sr, "_doh_resolve", None)
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    saved_engine = sr.RULES_ENGINE
+    saved_port = sr.PROXY_PORT
+    sys_calls = []
+    try:
+        def trap_gai(*a, **k):
+            sys_calls.append(a)
+            raise AssertionError("system DNS must not be called")
+        sr.socket.getaddrinfo = trap_gai
+        sr._doh_resolve_all = lambda host, cfg=None, timeout=3.5: ["20.205.243.166"]
+        sr._doh_resolve = lambda host, cfg=None, timeout=3.5: "20.205.243.166"
+        eng = sr.RuleEngine({"process_rules": {}, "domain_rules": [], "dns": {"safe": True}})
+        a, why = eng.decide("chrome.exe", "github.com")
+        check("安全 DNS 下判定代理域名不触发系统 DNS",
+              a == "proxy" and not sys_calls, "%s %s sys=%s" % (a, why, sys_calls))
+
+        called = []
+        sr._doh_resolve_all = lambda *a, **k: (called.append(1) or [])
+        sr._doh_resolve = lambda *a, **k: (called.append(1) or None)
+        eng_rule = sr.RuleEngine({"process_rules": {}, "dns": {"safe": True},
+                                  "domain_rules": [{"suffix": "blocked.example", "action": "proxy"}]})
+        a, why = eng_rule.decide("chrome.exe", "api.blocked.example")
+        check("显式代理域名规则不触发任何 DNS 解析",
+              a == "proxy" and "域名规则" in why and not called and not sys_calls,
+              "%s %s doh=%s sys=%s" % (a, why, called, sys_calls))
+
+        sr._doh_resolve_all = lambda *a, **k: []
+        sr._doh_resolve = lambda *a, **k: None
+        eng2 = sr.RuleEngine({"process_rules": {}, "domain_rules": [], "dns": {"safe": True}})
+        a, why = eng2.decide("chrome.exe", "www.example.cn")
+        check("安全 DNS 失败默认代理且不调用系统 DNS",
+              a == "proxy" and not sys_calls, "%s %s sys=%s" % (a, why, sys_calls))
+
+        # 自回环判断在安全 DNS 模式下同样只走 DoH
+        sr.PROXY_PORT = 8899
+        sr.RULES.clear()
+        sr.RULES.update({"dns": {"safe": True}})
+        sr._doh_resolve_all = lambda *a, **k: ["127.0.0.1"]
+        sr._doh_resolve = lambda *a, **k: "127.0.0.1"
+        sr.RULES_ENGINE = sr.RuleEngine({"process_rules": {}, "domain_rules": [], "dns": {"safe": True}})
+        blocked = sr._self_loop_blocked("loopback-alias.example", 8899)
+        check("安全 DNS 下回环域名判断走 DoH，不触发系统 DNS",
+              blocked and not sys_calls, "blocked=%s sys=%s" % (blocked, sys_calls))
+    finally:
+        sr.socket.getaddrinfo = saved_gai
+        if saved_res_all is not None:
+            sr._doh_resolve_all = saved_res_all
+        if saved_res_one is not None:
+            sr._doh_resolve = saved_res_one
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+        sr.RULES_ENGINE = saved_engine
+        sr.PROXY_PORT = saved_port
+
+def test_pump_long_connection_and_half_close():
+    print("== 长连接空闲超时 / Keepalive / 半关闭 ==")
+    import time as _time
+    idle_default = getattr(sr, "PUMP_IDLE_TIMEOUT", None)
+    grace_default = getattr(sr, "PUMP_HALF_CLOSE_GRACE", None)
+    check("默认空闲超时在 30～60 分钟之间",
+          isinstance(idle_default, (int, float)) and 1800 <= idle_default <= 3600, str(idle_default))
+    check("半关闭宽限期在 5～10 秒之间",
+          isinstance(grace_default, (int, float)) and 5 <= grace_default <= 10, str(grace_default))
+
+    def recv_exact(sock, n, timeout=2.0):
+        sock.settimeout(timeout)
+        buf = b""
+        while len(buf) < n:
+            part = sock.recv(n - len(buf))
+            if not part:
+                break
+            buf += part
+        return buf
+
+    conn_before = sr.TRAFFIC["conn"]
+
+    # 0) 真实的 _pump 必须给隧道两端 socket 开 SO_KEEPALIVE
+    keep_a1, keep_a2 = socket.socketpair()
+    keep_b1, keep_b2 = socket.socketpair()
+    tka = threading.Thread(target=sr._pump, args=(keep_a2, keep_b2), daemon=True)
+    tka.start()
+    _time.sleep(0.1)
+    try:
+        ka_ok = (keep_a2.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+                 and keep_b2.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1)
+    except Exception:
+        ka_ok = False
+    keep_a1.close()
+    keep_b1.close()
+    tka.join(2.0)
+    for ks in (keep_a1, keep_a2, keep_b1, keep_b2):
+        try:
+            ks.close()
+        except Exception:
+            pass
+    check("_pump 为隧道两端开启 SO_KEEPALIVE", ka_ok)
+    check("keepalive 测试后连接计数归还", sr.TRAFFIC["conn"] == conn_before,
+          "%s → %s" % (conn_before, sr.TRAFFIC["conn"]))
+
+    if not (isinstance(idle_default, (int, float)) and isinstance(grace_default, (int, float))):
+        return
+    saved = (sr.PUMP_IDLE_TIMEOUT, sr.PUMP_HALF_CLOSE_GRACE, sr.PUMP_POLL)
+    try:
+        # 1) 空闲未超时保持连接；超过整体空闲上限自动断开，线程与计数正确回收
+        sr.PUMP_IDLE_TIMEOUT, sr.PUMP_HALF_CLOSE_GRACE, sr.PUMP_POLL = 0.8, 0.25, 0.05
+        a1, a2 = socket.socketpair()
+        b1, b2 = socket.socketpair()
+        t = threading.Thread(target=sr._pump, args=(a2, b2), daemon=True)
+        t.start()
+        _time.sleep(0.35)          # 空闲但未到 0.8s：必须还活着
+        a1.sendall(b"ping-ssh")
+        check("空闲未超时前连接存活且正向转发正常",
+              recv_exact(b1, 8, 2.0) == b"ping-ssh", "idle-killed-too-early")
+        b1.sendall(b"pong")
+        check("反向转发正常", recv_exact(a1, 4, 2.0) == b"pong")
+        t.join(3.0)
+        check("整体空闲超过上限后自动断开并回收线程", not t.is_alive(), "alive=%s" % t.is_alive())
+        check("空闲断开后连接计数归还", sr.TRAFFIC["conn"] == conn_before,
+              "%s → %s" % (conn_before, sr.TRAFFIC["conn"]))
+        a1.close(); b1.close()
+
+        # 2) 单向正常 EOF（半关闭）：另一方向继续可用，且跨过异常宽限期仍不被误杀
+        sr.PUMP_IDLE_TIMEOUT, sr.PUMP_HALF_CLOSE_GRACE, sr.PUMP_POLL = 5.0, 0.25, 0.05
+        a1, a2 = socket.socketpair()
+        b1, b2 = socket.socketpair()
+        t = threading.Thread(target=sr._pump, args=(a2, b2), daemon=True)
+        t.start()
+        a1.sendall(b"request")
+        a1.shutdown(socket.SHUT_WR)
+        got_req = recv_exact(b1, 7, 2.0)
+        got_eof = recv_exact(b1, 1, 2.0)
+        check("客户端单向 EOF 后数据与 FIN 都传给上游", got_req == b"request" and got_eof == b"",
+              "%r %r" % (got_req, got_eof))
+        _time.sleep(0.5)           # 超过 0.25s 宽限期，证明正常半关闭没有宽限误杀
+        b1.sendall(b"late-response")
+        check("单向 EOF 后（超过宽限期）反向仍可传输长响应",
+              recv_exact(a1, 13, 2.0) == b"late-response", "half-close killed early")
+        check("半关闭期间发送线程仍存活", t.is_alive())
+        b1.shutdown(socket.SHUT_WR)
+        t.join(2.0)
+        check("双向 EOF 后隧道正常结束", not t.is_alive())
+        a1.close(); b1.close()
+        check("半关闭测试后连接计数归还", sr.TRAFFIC["conn"] == conn_before,
+              "%s → %s" % (conn_before, sr.TRAFFIC["conn"]))
+
+        # 3) 单向发送异常：另一方向获得宽限期排空在途数据，随后关闭双端
+        class _SendFailSock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.closed = False
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def settimeout(self, t):
+                return self._inner.settimeout(t)
+
+            def setsockopt(self, *a, **k):
+                return self._inner.setsockopt(*a, **k)
+
+            def recv(self, n):
+                return self._inner.recv(n)
+
+            def sendall(self, data):
+                raise OSError("send side broken")
+
+            def shutdown(self, how=0):
+                return self._inner.shutdown(how)
+
+            def close(self):
+                self.closed = True
+                return self._inner.close()
+
+        sr.PUMP_IDLE_TIMEOUT, sr.PUMP_HALF_CLOSE_GRACE, sr.PUMP_POLL = 10.0, 0.35, 0.05
+        a1, a2 = socket.socketpair()
+        b1, b2 = socket.socketpair()
+        wb2 = _SendFailSock(b2)
+        t = threading.Thread(target=sr._pump, args=(a2, wb2), daemon=True)
+        t0 = _time.monotonic()
+        t.start()
+        a1.sendall(b"boom")        # a2→wb2 发送失败，进入宽限期
+        _time.sleep(0.05)
+        b1.sendall(b"drain-ok")    # 另一方向在宽限期内仍应正常送达
+        check("单向异常后另一方向在宽限期内仍能传输",
+              recv_exact(a1, 8, 1.0) == b"drain-ok", "grace did not keep other direction")
+        check("异常后不会立刻硬拆连接", t.is_alive())
+        t.join(2.0)
+        elapsed = _time.monotonic() - t0
+        check("宽限期结束后关闭双端并回收线程",
+              not t.is_alive() and wb2.closed and 0.25 <= elapsed < 2.0,
+              "alive=%s closed=%s elapsed=%.2f" % (t.is_alive(), wb2.closed, elapsed))
+        a1.close(); b1.close()
+        check("异常路径后连接计数归还", sr.TRAFFIC["conn"] == conn_before,
+              "%s → %s" % (conn_before, sr.TRAFFIC["conn"]))
+    finally:
+        sr.PUMP_IDLE_TIMEOUT, sr.PUMP_HALF_CLOSE_GRACE, sr.PUMP_POLL = saved
+
+def test_state_atomic_write():
+    print("== 状态文件原子写入 ==")
+    import os as _os
+    path = Path(sr.STATE_PATH)
+    old = path.read_bytes() if path.exists() else None
+    try:
+        sr.save_state({"last_good": "1.1.1.1", "n": 1})
+        check("save_state 写入可读 JSON",
+              json.loads(path.read_text(encoding="utf-8")) == {"last_good": "1.1.1.1", "n": 1})
+        tmp_left = [p.name for p in path.parent.glob("*.tmp")]
+        check("成功写入后不残留临时文件", not tmp_left, str(tmp_left))
+
+        orig_replace = _os.replace
+
+        def boom(src, dst):
+            raise OSError("simulated interruption before replace")
+        _os.replace = boom
+        try:
+            sr.save_state({"last_good": "2.2.2.2", "n": 2})
+        finally:
+            _os.replace = orig_replace
+        after = json.loads(path.read_text(encoding="utf-8"))
+        check("replace 前中断时旧状态文件保持完整（不被截断/覆盖）",
+              after == {"last_good": "1.1.1.1", "n": 1}, str(after))
+        tmp_left = [p.name for p in path.parent.glob("*.tmp")]
+        check("失败路径清理临时文件", not tmp_left, str(tmp_left))
+    finally:
+        if old is None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            path.write_bytes(old)
+
+
+def test_pid_lookup_cache_fix():
+    print("== PID 定位校验（无陈旧缓存 + 双端口精确匹配） ==")
+    match = getattr(sr, "_match_client_pid", None)
+    check("提供 PID 精确匹配辅助函数 _match_client_pid", callable(match))
+    if callable(match):
+        rows = [(5555, 9999, 4242),        # 同 client_port 但连的是别的端口 → 诱饵
+                (60000, 8899, 1111),       # 精确双端口匹配
+                (60000, 8899, 2222)]       # 本进程自己
+        check("只接受 local_port 与 remote_port 同时匹配的其他进程",
+              match(rows, 60000, 8899, 2222) == 1111, str(match(rows, 60000, 8899, 2222)))
+        check("仅单边端口相同的诱饵行不会被误认",
+              match([(60000, 8888, 3333)], 60000, 8899, 2222) == 0)
+        check("本进程 PID 被排除", match([(60000, 8899, 2222)], 60000, 8899, 2222) == 0)
+
+    lookup = getattr(sr, "_lookup_pid_in_tcp_table", None)
+    if sr.IS_WIN and callable(lookup):
+        saved_lookup = sr._lookup_pid_in_tcp_table
+        seq = [1111, 2222]
+        calls = []
+        try:
+            sr._lookup_pid_in_tcp_table = lambda cp, pp: (calls.append((cp, pp)) or seq.pop(0))
+            p1 = sr.find_pid_for_client(60000, 8899)
+            p2 = sr.find_pid_for_client(60000, 8899)
+            check("相邻两次查询同一客户端端口都回到当前 TCP 表（无 3 秒陈旧缓存）",
+                  p1 == 1111 and p2 == 2222 and len(calls) == 2,
+                  "p1=%s p2=%s calls=%s" % (p1, p2, calls))
+        finally:
+            sr._lookup_pid_in_tcp_table = saved_lookup
+
+        # 真实子进程验证：反查到的是发起连接的那个进程
+        import subprocess
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        child = None
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(4)
+            listen_port = srv.getsockname()[1]
+            code = ("import socket,sys,time\n"
+                    "s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=3)\n"
+                    "s.sendall(str(s.getsockname()[1]).encode())\n"
+                    "time.sleep(10)\n")
+            child = subprocess.Popen([sys.executable, "-c", code, str(listen_port)],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            conn, _addr = srv.accept()
+            client_port = int(conn.recv(16).decode())
+            conn.close()
+            pid = sr.find_pid_for_client(client_port, listen_port)
+            check("真实子进程连接按客户端端口精确反查到子进程 PID",
+                  pid == child.pid, "got=%s expect=%s client_port=%s" % (pid, child.pid, client_port))
+        except Exception as e:
+            check("真实子进程 PID 反查", False, repr(e))
+        finally:
+            try:
+                srv.close()
+            except Exception:
+                pass
+            if child is not None:
+                try:
+                    child.kill()
+                    child.wait(3)
+                except Exception:
+                    pass
+
+
+def test_websocket_upgrade_forwarding():
+    print("== 明文 ws:// Upgrade 转发与双向隧道 ==")
+    import socketserver
+    import time as _time
+    seen = []
+
+    class _WsOrigin(socketserver.BaseRequestHandler):
+        def handle(self):
+            s = self.request
+            s.settimeout(4)
+            buf = b""
+            try:
+                while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+            except Exception:
+                return
+            head_text = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", "replace")
+            seen.append(head_text)
+            low = "\r\n" + head_text.lower()
+            first = head_text.lower().split("\r\n", 1)[0]
+            if "/reject" in first:
+                body = b"upgrade refused"
+                s.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                return
+            if "\r\nupgrade: websocket" not in low or "connection: upgrade" not in low:
+                s.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            while True:
+                try:
+                    data = s.recv(4096)
+                except Exception:
+                    break
+                if not data:
+                    break
+                s.sendall(b"echo:" + data)
+
+    class _WsServer(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    origin = _WsServer(("127.0.0.1", 0), _WsOrigin)
+    origin_port = origin.server_address[1]
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    saved_port = sr.PROXY_PORT
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    saved_engine = sr.RULES_ENGINE
+    srv = sr.ProxyServer(("127.0.0.1", 0), sr.ProxyHandler)
+    port = srv.server_address[1]
+    sr.PROXY_PORT = port
+    sr.RULES.clear()
+    sr.RULES.update({"core": {"enabled": False}, "upstream": {"enabled": False},
+                     "dns": {"safe": False}})
+    sr.RULES_ENGINE = sr.RuleEngine({"process_rules": {}, "domain_rules": []})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def recv_until(sock, marker, timeout=3.0):
+        buf = b""
+        deadline = _time.monotonic() + timeout
+        while marker not in buf and _time.monotonic() < deadline:
+            try:
+                part = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not part:
+                break
+            buf += part
+        return buf
+
+    try:
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=3)
+            c.settimeout(3)
+            c.sendall(("GET http://127.0.0.1:%d/ws HTTP/1.1\r\n"
+                       "Host: 127.0.0.1:%d\r\n"
+                       "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                       % (origin_port, origin_port)).encode())
+            head = recv_until(c, b"\r\n\r\n", 3.0)
+            check("代理保留 Upgrade/Connection 头并收到 101",
+                  head.startswith(b"HTTP/1.1 101") and seen
+                  and "upgrade: websocket" in seen[-1].lower(),
+                  "resp=%r seen=%r" % (head[:80], (seen[-1][:120] if seen else None)))
+            c.sendall(b"ping-1")
+            got = recv_until(c, b"echo:ping-1", 3.0)
+            check("101 后客户端→目标方向帧可达（目标回显）", b"echo:ping-1" in got, repr(got))
+            c.sendall(b"ping-2")
+            got2 = recv_until(c, b"echo:ping-2", 3.0)
+            check("101 后双向帧持续可用", b"echo:ping-2" in got2, repr(got2))
+            c.shutdown(socket.SHUT_WR)
+            tail = b""
+            deadline = _time.monotonic() + 3
+            while _time.monotonic() < deadline:
+                try:
+                    part = c.recv(4096)
+                except socket.timeout:
+                    break
+                if not part:
+                    break
+                tail += part
+            c.close()
+            check("客户端半关闭后目标关闭，隧道正常收尾", tail == b"", repr(tail))
+        except Exception as e:
+            check("明文 ws:// Upgrade 转发流程", False, repr(e))
+
+        try:
+            c2 = socket.create_connection(("127.0.0.1", port), timeout=3)
+            c2.settimeout(3)
+            c2.sendall(("GET http://127.0.0.1:%d/reject HTTP/1.1\r\n"
+                        "Host: 127.0.0.1:%d\r\n"
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                        % (origin_port, origin_port)).encode())
+            resp2 = b""
+            deadline = _time.monotonic() + 3
+            while _time.monotonic() < deadline:
+                try:
+                    part = c2.recv(4096)
+                except socket.timeout:
+                    break
+                if not part:
+                    break
+                resp2 += part
+            c2.close()
+            check("目标拒绝升级（非 101）时错误响应完整返回客户端",
+                  resp2.startswith(b"HTTP/1.1 400") and resp2.endswith(b"upgrade refused"),
+                  repr(resp2[:120]))
+        except Exception as e:
+            check("非 101 升级拒绝响应转发", False, repr(e))
+    finally:
+        sr.PROXY_PORT = saved_port
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+        sr.RULES_ENGINE = saved_engine
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        srv.server_close()
+        try:
+            origin.shutdown()
+        except Exception:
+            pass
+        origin.server_close()
+
+
+def test_own_ports_registry():
+    print("== 监听端口统一登记（替代硬编码） ==")
+    saved_port = sr.PROXY_PORT
+    saved_srv = getattr(sr, "PROXY_SERVER", None)
+    saved_socks = getattr(sr, "SOCKS_SERVER", None)
+    srv = None
+    reg = getattr(sr, "_register_listen_port", None)
+    unreg = getattr(sr, "_unregister_listen_port", None)
+    check("提供监听端口登记/注销接口", callable(reg) and callable(unreg))
+    if not (callable(reg) and callable(unreg)):
+        return
+    try:
+        sr.PROXY_PORT = 8899
+        sr.PROXY_SERVER = None
+        sr.SOCKS_SERVER = None
+        reg(45678)
+        check("登记的自定义监听端口进入 _own_ports 并参与回环防护",
+              45678 in sr._own_ports() and sr._self_loop_blocked("127.0.0.1", 45678))
+        unreg(45678)
+        check("注销后端口从 _own_ports 移除",
+              45678 not in sr._own_ports() and not sr._self_loop_blocked("127.0.0.1", 45678))
+
+        srv = sr.ProxyServer(("127.0.0.1", 0), sr.ProxyHandler)
+        real_port = srv.server_address[1]
+        check("实际绑定的服务端口自动加入 _own_ports（无需硬编码）",
+              real_port in sr._own_ports() and sr._self_loop_blocked("127.0.0.1", real_port),
+              "port=%s own=%s" % (real_port, sorted(sr._own_ports())))
+        srv.server_close()
+        srv = None
+        check("服务关闭后端口自动注销", real_port not in sr._own_ports(),
+              "port=%s own=%s" % (real_port, sorted(sr._own_ports())))
+        check("PAC 端口统一由常量提供",
+              getattr(sr, "PAC_PORT", None) == 8765 and sr.PAC_PORT in sr._own_ports(),
+              str(getattr(sr, "PAC_PORT", None)))
+    finally:
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        sr.PROXY_PORT = saved_port
+        sr.PROXY_SERVER = saved_srv
+        sr.SOCKS_SERVER = saved_socks
+
+
 if __name__ == "__main__":
     for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
@@ -1221,10 +2061,19 @@ if __name__ == "__main__":
                test_http_body_framing,
                test_factory_reset_source_mode,
                test_atomic_rules_save,
+               test_self_loop_guard_and_empty_body_length,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
                test_upstream_profile_tunnel_check, test_upstream_profiles, test_upstream_health_helpers, test_upstream_auth,
-               test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download):
+               test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download,
+               test_node_switch_mutex,
+               test_doh_multi_record_and_conservative_split,
+               test_safe_dns_no_leak,
+               test_pump_long_connection_and_half_close,
+               test_state_atomic_write,
+               test_pid_lookup_cache_fix,
+               test_websocket_upgrade_forwarding,
+               test_own_ports_registry):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
     if FAIL:
