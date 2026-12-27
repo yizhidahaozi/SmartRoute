@@ -3917,6 +3917,19 @@ def start_socks5():
     return 0
 
 
+MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024
+MAX_HTTP_CHUNK_COUNT = 100000
+MAX_HTTP_TRAILER_BYTES = 64 * 1024
+
+
+def _header_values(headers, name):
+    try:
+        return list(headers.get_all(name, []))
+    except Exception:
+        value = headers.get(name)
+        return [] if value is None else [value]
+
+
 def _read_exact_stream(stream, length):
     """从 HTTP 请求流读取指定字节数；提前 EOF 视为请求体截断。"""
     chunks = []
@@ -3931,46 +3944,54 @@ def _read_exact_stream(stream, length):
 
 
 def _read_http_request_body(stream, headers):
-    """读取并保留 HTTP 请求体 framing，支持 Content-Length / chunked。"""
-    transfer = str(headers.get("Transfer-Encoding") or "").strip().lower()
+    """严格校验 HTTP 请求体 framing，拒绝请求走私歧义并保留合法 framing。"""
+    transfer_values = _header_values(headers, "Transfer-Encoding")
+    length_values = _header_values(headers, "Content-Length")
+    if transfer_values and length_values:
+        raise ValueError("Transfer-Encoding 与 Content-Length 不得同时出现")
+    if len(transfer_values) > 1 or len(length_values) > 1:
+        raise ValueError("重复的 HTTP 消息长度头不被接受")
+    transfer = str(transfer_values[0] if transfer_values else "").strip().lower()
     if transfer:
         codings = [x.strip() for x in transfer.split(",") if x.strip()]
         if codings != ["chunked"]:
             raise ValueError("不支持的 Transfer-Encoding")
-        chunks = []
+        chunks, total, count, trailer_total = [], 0, 0, 0
         while True:
             line = stream.readline(8193)
             if not line or len(line) > 8192 or not line.endswith(b"\r\n"):
                 raise ValueError("无效的 chunk size 行")
             chunks.append(line)
             size_text = line[:-2].split(b";", 1)[0].strip()
-            try:
-                size = int(size_text, 16)
-            except Exception:
+            if not size_text or any(c not in b"0123456789abcdefABCDEF" for c in size_text):
                 raise ValueError("无效的 chunk size")
-            if size < 0:
-                raise ValueError("无效的 chunk size")
+            size = int(size_text, 16)
+            count += 1
+            if count > MAX_HTTP_CHUNK_COUNT or total + size > MAX_HTTP_BODY_BYTES:
+                raise ValueError("HTTP 请求体超过大小或分块数量限制")
             if size:
                 data = _read_exact_stream(stream, size + 2)
                 if not data.endswith(b"\r\n"):
                     raise ValueError("chunk 数据缺少 CRLF")
+                total += size
                 chunks.append(data)
                 continue
-            # 末尾 trailers 逐行保留，空行结束请求体。
             while True:
                 trailer = stream.readline(8193)
-                if not trailer or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                trailer_total += len(trailer or b"")
+                if (not trailer or len(trailer) > 8192 or
+                        trailer_total > MAX_HTTP_TRAILER_BYTES or
+                        not trailer.endswith(b"\r\n")):
                     raise ValueError("无效的 chunk trailer")
                 chunks.append(trailer)
                 if trailer == b"\r\n":
                     return b"".join(chunks)
-    length_text = str(headers.get("Content-Length") or "0").strip()
-    try:
-        length = int(length_text)
-    except Exception:
+    length_text = str(length_values[0] if length_values else "0").strip()
+    if not length_text or not length_text.isascii() or not length_text.isdigit():
         raise ValueError("无效的 Content-Length")
-    if length < 0:
-        raise ValueError("无效的 Content-Length")
+    length = int(length_text)
+    if length > MAX_HTTP_BODY_BYTES:
+        raise ValueError("HTTP 请求体超过 64 MiB 限制")
     return _read_exact_stream(stream, length) if length else b""
 
 
@@ -3991,11 +4012,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _deny(self, code, why):
         """拦下来直接告诉客户端，不偷偷直连"""
         try:
-            body = ("多功能订阅连接失败：%s\n\n可能原因：节点已失效、参数不对、或服务器暂时不可达。\n"
-                    "需要临时放行可到「多功能订阅」页勾选「连不上时允许直连」。" % why).encode("utf-8")
+            body = ("SmartRoute 请求被拒绝：%s\n" % why).encode("utf-8")
+            reason = {400: "Bad Request", 417: "Expectation Failed",
+                      502: "Bad Gateway", 503: "Service Unavailable"}.get(code, "Proxy Error")
             head = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
                     "Content-Length: %d\r\nConnection: close\r\n\r\n"
-                    % (code, "Bad Gateway" if code == 502 else "Service Unavailable", len(body)))
+                    % (code, reason, len(body)))
             self.connection.sendall(head.encode("latin-1", "ignore") + body)
         except Exception:
             pass
@@ -4047,6 +4069,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _plain_http(self):
+        expect_values = _header_values(self.headers, "Expect")
+        if expect_values:
+            expectations = [x.strip().lower() for v in expect_values for x in str(v).split(",") if x.strip()]
+            if expectations != ["100-continue"]:
+                self._deny(417, "不支持的 Expect 请求头")
+                self.close_connection = True
+                return
+            try:
+                self.connection.sendall(b"HTTP/1.1 100 Continue\\r\\n\\r\\n")
+            except Exception:
+                self.close_connection = True
+                return
         try:
             body = _read_http_request_body(self.rfile, self.headers)
         except Exception as e:
@@ -4106,8 +4140,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "Host: %s" % authority,
             ]
             # 客户端发来的 Proxy-Authorization 属于本地代理认证域，绝不能泄漏给上游/源站。
+            connection_tokens = set()
+            for value in _header_values(self.headers, "Connection"):
+                connection_tokens.update(x.strip().lower() for x in str(value).split(",") if x.strip())
             skip = {"host", "proxy-connection", "proxy-authorization", "proxy-authenticate",
-                    "connection", "keep-alive", "content-length"}
+                    "connection", "keep-alive", "content-length", "te", "trailer", "upgrade"}
+            skip.update(connection_tokens)
             for k, v in self.headers.items():
                 if k.lower() not in skip:
                     lines.append("%s: %s" % (k, v))
