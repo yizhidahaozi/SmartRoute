@@ -495,21 +495,21 @@ def _ensure_log_writer():
 
 def flush_log_disk(timeout=1.0):
     """等待 barrier 前的日志完成落盘尝试；超时返回 False。"""
-    _ensure_log_writer()
     event = threading.Event()
     with _log_enqueue_lock:
+        _ensure_log_writer()
         _disk_queue.put((_LOG_FLUSH_MARKER, event))
     return event.wait(max(0.0, float(timeout)))
 
 
 def log(msg, level="信息"):
     line = "[%s] [%s] %s" % (time.strftime("%H:%M:%S"), level, msg)
-    with _log_lock:
-        LOG_LINES.append(line)
-        if len(LOG_LINES) > 3000:
-            del LOG_LINES[:-1500]
-    _ensure_log_writer()
     with _log_enqueue_lock:
+        with _log_lock:
+            LOG_LINES.append(line)
+            if len(LOG_LINES) > 3000:
+                del LOG_LINES[:-1500]
+        _ensure_log_writer()
         _disk_queue.put(line)
         _log_queue.put(line)
 
