@@ -523,6 +523,33 @@ def test_import_export():
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
+def test_http_body_framing():
+    print("== HTTP 请求体 framing ==")
+    import io
+    chunked = (b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n"
+               b"X-Checksum: ok\r\n\r\n")
+    got = sr._read_http_request_body(io.BytesIO(chunked),
+                                     {"Transfer-Encoding": "chunked"})
+    check("chunked 请求体保留原始 framing 与 trailers", got == chunked, repr(got))
+    fixed = sr._read_http_request_body(io.BytesIO(b"payload"),
+                                       {"Content-Length": "7"})
+    check("Content-Length 请求体完整读取", fixed == b"payload", repr(fixed))
+    raised = False
+    try:
+        sr._read_http_request_body(io.BytesIO(b"short"),
+                                   {"Content-Length": "10"})
+    except ValueError:
+        raised = True
+    check("截断请求体被拒绝", raised)
+    raised = False
+    try:
+        sr._read_http_request_body(io.BytesIO(b"abc"),
+                                   {"Transfer-Encoding": "gzip"})
+    except ValueError:
+        raised = True
+    check("不支持的 Transfer-Encoding 被拒绝", raised)
+
+
 def test_plain_http_upstream_forwarding():
     print("== HTTP 请求经上游转发 ==")
     import io
@@ -817,6 +844,7 @@ if __name__ == "__main__":
                test_pac, test_subscription, test_helpers, test_log_async,
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,
+               test_http_body_framing,
                test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
