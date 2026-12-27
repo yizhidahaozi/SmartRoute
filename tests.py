@@ -499,8 +499,27 @@ def test_update():
     print("== 在线更新：只检查、提示，不自动安装 ==")
     check("版本号比较", sr._ver_tuple("2.10") > sr._ver_tuple("2.2")
           and sr._ver_tuple("v2.2.0") == sr._ver_tuple("2.2"))
-    m = sr.parse_manifest('{"version":"2.3","url":"https://x/a.exe","sha256":"ABC","notes":"新功能"}')
-    check("清单解析", m["version"] == "2.3" and m["sha256"] == "abc" and m["notes"] == "新功能", str(m))
+    valid_sha = "a" * 64
+    m = sr.parse_manifest('{"version":"2.3","url":"https://x/a.exe","sha256":"%s","notes":"新功能"}' % valid_sha)
+    check("清单解析与 SHA256 标准化",
+          m["version"] == "2.3" and m["sha256"] == valid_sha and m["notes"] == "新功能", str(m))
+    for bad_manifest in (
+        '{"version":"2.4","url":"http://x/a.exe","sha256":"%s"}' % valid_sha,
+        '{"version":"2.4","url":"https://x/a.exe","sha256":"ABC"}',
+        '{"version":"2.4","url":"https://user:pass@x/a.exe","sha256":"%s"}' % valid_sha,
+    ):
+        raised = False
+        try:
+            sr.parse_manifest(bad_manifest)
+        except ValueError:
+            raised = True
+        check("拒绝非 HTTPS、无效哈希或带凭据的更新地址", raised, bad_manifest)
+    raised = False
+    try:
+        sr.smart_download("http://x/a.exe", "ignored.exe")
+    except ValueError:
+        raised = True
+    check("更新下载器拒绝 HTTP 明文地址", raised)
     for bad in ("nope", '{"url":"x"}', "[]"):
         raised = False
         try:
