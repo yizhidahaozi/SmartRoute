@@ -605,6 +605,31 @@ def test_http_body_framing():
     except ValueError:
         raised = True
     check("不支持的 Transfer-Encoding 被拒绝", raised)
+    from email.message import Message
+    ambiguous = Message()
+    ambiguous["Transfer-Encoding"] = "chunked"
+    ambiguous["Content-Length"] = "4"
+    raised = False
+    try:
+        sr._read_http_request_body(io.BytesIO(b"0\\r\\n\\r\\n"), ambiguous)
+    except ValueError:
+        raised = True
+    check("同时出现 Transfer-Encoding 和 Content-Length 时拒绝请求", raised)
+    duplicate = Message()
+    duplicate["Content-Length"] = "4"
+    duplicate["Content-Length"] = "4"
+    raised = False
+    try:
+        sr._read_http_request_body(io.BytesIO(b"data"), duplicate)
+    except ValueError:
+        raised = True
+    check("重复 Content-Length 被拒绝", raised)
+    invalid = False
+    try:
+        sr._read_http_request_body(io.BytesIO(b""), {"Content-Length": "+1"})
+    except ValueError:
+        invalid = True
+    check("非十进制 Content-Length 被拒绝", invalid)
 
 
 def test_plain_http_upstream_forwarding():
@@ -707,6 +732,34 @@ def test_plain_http_upstream_forwarding():
         check("HTTP 上游将 origin-form 转为 absolute-form 并保留端口",
               origin_wire.startswith("GET http://example.com:8080/upload?q=1 HTTP/1.1")
               and "Host: example.com:8080" in origin_wire, origin_wire[:160])
+
+        # Expect: 100-continue 必须先给客户端临时响应，再读取请求体。
+        expect_target = _Target()
+        sr.socket.create_connection = lambda addr, timeout=0: expect_target
+        h4 = sr.ProxyHandler.__new__(sr.ProxyHandler)
+        h4.headers = Message()
+        h4.headers["Host"] = "example.com"
+        h4.headers["Content-Length"] = "4"
+        h4.headers["Expect"] = "100-continue"
+        h4.headers["Connection"] = "X-Hop"
+        h4.headers["X-Hop"] = "must-not-forward"
+        h4.path = "http://example.com/upload"
+        h4.command = "POST"
+        h4.rfile = io.BytesIO(b"data")
+        h4.client_address = ("127.0.0.1", 12348)
+        h4.connection = _Client()
+        h4.close_connection = False
+        h4._client_proc = lambda: "test.exe"
+        h4._plain_http()
+        expect_client_wire = h4.connection.sent
+        expect_upstream_wire = expect_target.sent.decode("iso-8859-1", "ignore")
+        check("Expect: 100-continue 在读取请求体前响应客户端",
+              expect_client_wire.startswith(b"HTTP/1.1 100 Continue\\r\\n\\r\\n"),
+              repr(expect_client_wire[:80]))
+        check("Expect 请求体完整转发", expect_upstream_wire.endswith("data"), expect_upstream_wire[-80:])
+        check("Connection 指定的 hop-by-hop 头不会转发",
+              "X-Hop:" not in expect_upstream_wire and "must-not-forward" not in expect_upstream_wire,
+              expect_upstream_wire)
     finally:
         (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
          sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream) = saved
