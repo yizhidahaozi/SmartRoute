@@ -2,5 +2,6 @@
   "version": "2.4",
   "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.4/SmartRoute-v2.4-win64.exe",
   "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.4",
+  "sha256": "db23f5d08959bff5bcf9841bec31c29bfe6dde0497daecc8359eb01d17441a55",
   "notes": "v2.4：稳定性与上游代理管理更新。修复 CONNECT/SOCKS 隧道首包预读丢失；强化 Windows 系统代理快照恢复；支持多个已保存上游代理、独立认证、真实隧道验证后切换；增加上游健康检测、延迟排序和失败计数。包含本分支累计的回归测试与稳定性修复。"
 }
