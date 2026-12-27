@@ -183,8 +183,9 @@ def test_log_async():
         sr._log_writer[0] = None
         sr.log("测试一行", "信息")
         sr.log("测试二行", "自动")
-        sr.flush_log_disk(1.5)
+        flushed = sr.flush_log_disk(1.5)
         txt = sr.LOG_PATH.read_text(encoding="utf-8") if sr.LOG_PATH.exists() else ""
+        check("flush barrier 确认写盘线程完成", flushed)
         check("两行日志都落盘", "测试一行" in txt and "测试二行" in txt, repr(txt))
         check("LOG_LINES 内存也保留", len(sr.LOG_LINES) == 2)
     finally:
