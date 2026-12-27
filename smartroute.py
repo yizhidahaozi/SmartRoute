@@ -1918,7 +1918,8 @@ def parse_share_link(raw):
     for pre, proto in (("socks5://", "socks"), ("socks://", "socks"), ("http://", "http")):
         if low.startswith(pre):
             u = urlparse(s)
-            n = _node_base(proto, unquote(u.fragment or ""), u.hostname or "", u.port or 1080)
+            default_port = 1080 if proto == "socks" else 8080
+            n = _node_base(proto, unquote(u.fragment or ""), u.hostname or "", u.port or default_port)
             if u.username:
                 n["pass"] = unquote(u.username) + ":" + unquote(u.password or "")
             if not n["host"]:
@@ -2471,7 +2472,16 @@ def build_xray_config(node, http_port, socks_port):
                                        "method": node.get("method") or "aes-256-gcm",
                                        "password": node.get("pass", "")}]}
     elif proto in ("socks", "http"):
-        ob["settings"] = {"servers": [{"address": host, "port": port}]}
+        server = {"address": host, "port": port}
+        # 分享链接把用户名和密码存为 user:pass；无认证节点不生成 users 字段。
+        credential = str(node.get("pass") or "")
+        if credential:
+            user, sep, password = credential.partition(":")
+            if not sep:
+                user, password = credential, ""
+            if user:
+                server["users"] = [{"user": user, "pass": password}]
+        ob["settings"] = {"servers": [server]}
     else:
         raise ValueError("不支持的内核协议：" + proto)
 
