@@ -986,6 +986,9 @@ def _doh_resolve(host, cfg=None, timeout=3.5):
     try:
         ipaddress.ip_address(doh_host)
     except ValueError:
+        # 不经本地代理时，DoH 服务器域名本身也不能交给系统 DNS 解析。
+        if not cfg.get("via_proxy", True):
+            return None
         if doh_host.lower() == host.lower():
             return None          # 避免解析 DoH 服务器自己时递归
     try:
