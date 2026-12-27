@@ -5055,6 +5055,7 @@ def build_gui(config):
     def do_scan_up():
         scan_upstream()
         root.after(0, refresh_up)
+        root.after(0, refresh_profile_combo)
 
     btns = ttk.Frame(ov, padding=(0, 14, 0, 0))
     btns.pack(fill="x")
@@ -5432,6 +5433,13 @@ def build_gui(config):
         if nu == str(u.get("auth_user") or "") and npw == str(u.get("auth_pass") or ""):
             return
         u["auth_user"], u["auth_pass"] = nu, npw
+        if u.get("mode") == "profile" and u.get("selected_profile"):
+            for profile in upstream_profiles():
+                if profile["id"] == u["selected_profile"]:
+                    save_upstream_profile(profile["host"], profile["port"], profile["proto"],
+                                          profile["name"], nu, npw)
+                    break
+            refresh_profile_combo()
         save_rules_quiet()
         log("上游代理账号已保存" if nu else "上游代理账号已清空（不使用认证）", "自动")
 
@@ -5447,6 +5455,70 @@ def build_gui(config):
     for _w in (_eu, _ep):
         _w.bind("<FocusOut>", save_up_auth)
         _w.bind("<Return>", save_up_auth)
+
+    # 多个局域网上游代理：扫描结果和手动添加的端点都保存在列表中。
+    profile_row = ttk.Frame(up_tab)
+    profile_row.pack(anchor="w", fill="x", pady=(10, 0))
+    ttk.Label(profile_row, text="已保存的上游：").pack(side="left")
+    profile_var = tk.StringVar(value="")
+    profile_combo = ttk.Combobox(profile_row, textvariable=profile_var,
+                                 state="readonly", width=38)
+    profile_combo.pack(side="left", padx=(4, 8))
+
+    def refresh_profile_combo():
+        profiles = upstream_profiles()
+        profile_combo["values"] = [p["name"] for p in profiles]
+        selected = up_cfg().get("selected_profile")
+        current = next((i for i, p in enumerate(profiles) if p["id"] == selected), -1)
+        if current >= 0:
+            profile_combo.current(current)
+        elif profiles:
+            profile_combo.set("请选择上游代理")
+        else:
+            profile_combo.set("暂无已保存代理")
+
+    def on_profile_selected(_event=None):
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            return
+        p = select_upstream_profile(profiles[idx]["id"])
+        host_var.set(p["host"])
+        port_var.set(str(p["port"]))
+        auth_user_var.set(p["auth_user"])
+        auth_pass_var.set(p["auth_pass"])
+        up_en_var.set(True)
+        save_rules()
+        refresh_up()
+        log("已手动切换上游代理：%s" % p["name"], "自动")
+
+    def test_selected_profile():
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            messagebox.showinfo("提示", "请先选择一个上游代理")
+            return
+        p = profiles[idx]
+        ok = test_upstream(p["host"], p["port"], p["proto"])
+        log("上游测试 %s：%s" % (p["name"], "连接成功" if ok else "连接失败"), "自动" if ok else "警告")
+        messagebox.showinfo("上游测试", "%s：%s" % (p["name"], "连接成功" if ok else "连接失败"))
+
+    def delete_selected_profile():
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            return
+        p = profiles[idx]
+        remove_upstream_profile(p["id"])
+        save_rules()
+        refresh_profile_combo()
+        refresh_up()
+        log("已从上游列表删除：%s" % p["name"], "自动")
+
+    profile_combo.bind("<<ComboboxSelected>>", on_profile_selected)
+    btn(profile_row, "测试", command=test_selected_profile).pack(side="left", padx=(0, 6))
+    btn(profile_row, "删除", kind="danger", command=delete_selected_profile).pack(side="left")
+    refresh_profile_combo()
 
     # ---------- 日志 ----------
     log_tab = ttk.Frame(content, padding=12)
@@ -6870,11 +6942,20 @@ def build_gui(config):
             messagebox.showwarning("提示", "请填写正确的地址和端口")
             return
         u = up_cfg()
-        u.update({"mode": "manual", "host": h, "http_port": int(p), "enabled": True})
+        try:
+            pid = save_upstream_profile(
+                h, int(p), str(u.get("proto") or "http"),
+                auth_user=auth_user_var.get().strip(),
+                auth_pass=auth_pass_var.get())
+        except Exception as e:
+            messagebox.showwarning("提示", str(e))
+            return
+        u["enabled"] = True
         up_en_var.set(True)
         save_rules()
+        refresh_profile_combo()
         refresh_up()
-        log("上游已手动固定为 %s:%s" % (h, p), "自动")
+        log("上游已保存并切换为 %s:%s" % (h, p), "自动")
         if core_cfg().get("enabled"):
             log("注意：多功能订阅还开着，它优先。要用这个上游，先在「多功能订阅」页点「停用」", "警告")
 
