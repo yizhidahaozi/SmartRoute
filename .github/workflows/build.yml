@@ -1,6 +1,6 @@
 name: Build & Package
 
-# main / 稳定性分支推送及 PR：运行自测并验证 Windows 打包
+# main / 稳定性分支推送及 PR：先运行完整回归自测，再验证 Windows 打包
 # 打标签 v* 时：跑自测 → 打包 exe + 源码 zip → 传 Release 资产
 # 也可以在 Actions 页面手动运行：产物在本次运行的 Artifacts 里
 on:
