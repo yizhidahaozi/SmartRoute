@@ -786,6 +786,47 @@ def test_plain_http_upstream_forwarding():
          sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream) = saved
 
 
+def test_upstream_profiles():
+    print("== 多上游代理配置与手动选择 ==")
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.RULES["core"] = {"enabled": False}
+        sr.RULES["upstream"] = {"enabled": True, "mode": "auto"}
+        first = sr.save_upstream_profile("192.168.1.10", 7890, "http",
+                                         name="客厅代理", auth_user="alice", auth_pass="a1")
+        second = sr.save_upstream_profile("192.168.1.20", 1080, "socks",
+                                          name="书房代理", auth_user="bob", auth_pass="b2")
+        profiles = sr.upstream_profiles()
+        check("可保存同一局域网内多个不同上游代理",
+              len(profiles) == 2 and {p["id"] for p in profiles} == {first, second},
+              str(profiles))
+        p = sr.select_upstream_profile(first)
+        check("手动选择后 get_upstream 指向所选代理",
+              sr.get_upstream() == ("192.168.1.10", 7890, "http"), str(sr.get_upstream()))
+        check("每个上游使用各自独立的认证信息",
+              sr._upstream_auth(sr.get_upstream()) == ("alice", "a1"),
+              str(sr._upstream_auth(sr.get_upstream())))
+        sr.select_upstream_profile(second)
+        check("切换到第二个代理后端点与协议正确",
+              sr.get_upstream() == ("192.168.1.20", 1080, "socks"), str(sr.get_upstream()))
+        check("切换后认证信息同步切换",
+              sr._upstream_auth(sr.get_upstream()) == ("bob", "b2"),
+              str(sr._upstream_auth(sr.get_upstream())))
+        sr.remove_upstream_profile(second)
+        check("删除当前选中代理后恢复自动模式",
+              sr.up_cfg().get("mode") == "auto" and sr.get_upstream() is None,
+              str(sr.up_cfg()))
+        invalid = False
+        try:
+            sr.save_upstream_profile("bad-host", 70000, "http")
+        except ValueError:
+            invalid = True
+        check("无效端口不能保存为上游配置", invalid)
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+
+
 def test_upstream_auth():
     print("== 上游代理认证 ==")
     http_node = sr.parse_share_link("http://alice:secret@proxy.example/path")
@@ -1118,7 +1159,7 @@ if __name__ == "__main__":
                test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
-               test_upstream_auth,
+               test_upstream_profiles, test_upstream_auth,
                test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
