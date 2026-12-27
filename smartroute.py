@@ -1584,7 +1584,103 @@ def up_cfg():
     u.setdefault("enabled", True)     # 上游总开关
     u.setdefault("mode", "auto")      # auto / manual
     u.setdefault("allow_fallback", True)  # 上游不通时是否允许直连（关掉=拦截，不暴露真实 IP）
+    u.setdefault("profiles", [])
+    u.setdefault("selected_profile", "")
     return u
+
+
+def _upstream_profile_id(host, port, proto):
+    return "%s|%s|%s" % (str(host).strip().lower(), int(port), str(proto).lower())
+
+
+def upstream_profiles():
+    """返回已保存的上游代理列表，并兼容旧版单个手动上游配置。"""
+    u = up_cfg()
+    raw = u.get("profiles")
+    if not isinstance(raw, list):
+        raw = []
+    result, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            host = str(item.get("host") or "").strip()
+            port = int(item.get("port") or 0)
+            proto = str(item.get("proto") or "http").lower()
+            if not host or not 1 <= port <= 65535 or proto not in ("http", "socks"):
+                continue
+            pid = _upstream_profile_id(host, port, proto)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            result.append({
+                "id": pid, "name": str(item.get("name") or "%s:%d" % (host, port)),
+                "host": host, "port": port, "proto": proto,
+                "auth_user": str(item.get("auth_user") or ""),
+                "auth_pass": str(item.get("auth_pass") or ""),
+            })
+        except (TypeError, ValueError):
+            continue
+    # 旧版手动上游迁移为一个可选配置，不丢失已有认证字段。
+    if u.get("mode") == "manual" and u.get("host"):
+        try:
+            host = str(u["host"]).strip()
+            port = int(u.get("http_port") or 10809)
+            proto = str(u.get("proto") or "http").lower()
+            pid = _upstream_profile_id(host, port, proto)
+            if pid not in seen and proto in ("http", "socks") and 1 <= port <= 65535:
+                result.insert(0, {
+                    "id": pid, "name": "%s:%d" % (host, port),
+                    "host": host, "port": port, "proto": proto,
+                    "auth_user": str(u.get("auth_user") or ""),
+                    "auth_pass": str(u.get("auth_pass") or ""),
+                })
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def save_upstream_profile(host, port, proto="http", name=None,
+                          auth_user="", auth_pass=""):
+    """新增或更新一个上游配置；相同端点更新认证信息而不重复创建。"""
+    host = str(host or "").strip()
+    port = int(port)
+    proto = str(proto or "http").lower()
+    if not host or not 1 <= port <= 65535 or proto not in ("http", "socks"):
+        raise ValueError("上游地址、端口或协议无效")
+    pid = _upstream_profile_id(host, port, proto)
+    u = up_cfg()
+    profiles = [p for p in upstream_profiles() if p["id"] != pid]
+    profiles.append({
+        "id": pid, "name": str(name or "%s:%d (%s)" % (host, port, proto.upper())),
+        "host": host, "port": port, "proto": proto,
+        "auth_user": str(auth_user or ""), "auth_pass": str(auth_pass or ""),
+    })
+    u["profiles"] = profiles[:100]
+    u["selected_profile"] = pid
+    u.update({"mode": "profile", "host": host, "http_port": port, "proto": proto})
+    return pid
+
+
+def select_upstream_profile(profile_id):
+    u = up_cfg()
+    for p in upstream_profiles():
+        if p["id"] == profile_id:
+            u.update({"mode": "profile", "selected_profile": p["id"],
+                      "host": p["host"], "http_port": p["port"], "proto": p["proto"],
+                      "auth_user": p["auth_user"], "auth_pass": p["auth_pass"]})
+            return p
+    raise ValueError("找不到指定的上游配置")
+
+
+def remove_upstream_profile(profile_id):
+    u = up_cfg()
+    u["profiles"] = [p for p in upstream_profiles() if p["id"] != profile_id]
+    if u.get("selected_profile") == profile_id:
+        u["selected_profile"] = ""
+        u["mode"] = "auto"
+        u["host"] = "auto"
+        u["http_port"] = 0
 
 
 def get_upstream():
@@ -1606,6 +1702,13 @@ def get_upstream():
     if not u.get("enabled", True):
         return None
 
+    if u.get("mode") == "profile" and u.get("selected_profile"):
+        for profile in upstream_profiles():
+            if profile["id"] == u.get("selected_profile"):
+                up = (profile["host"], profile["port"], profile["proto"])
+                if not _is_self(up[0], up[1]):
+                    return up
+                return None
     if u.get("mode", "auto") == "manual" and u.get("host"):
         up = (u["host"], int(u.get("http_port") or 10809), str(u.get("proto") or "http").lower())
         if not _is_self(up[0], up[1]):
@@ -3726,6 +3829,11 @@ def _upstream_auth(up):
     except Exception:
         pass
     u = up_cfg()
+    if u.get("mode") == "profile":
+        for profile in upstream_profiles():
+            if (profile["host"], profile["port"], profile["proto"]) == (
+                    str(up[0]), int(up[1]), str(up[2]).lower()):
+                return profile["auth_user"], profile["auth_pass"]
     return str(u.get("auth_user") or ""), str(u.get("auth_pass") or "")
 
 
