@@ -666,7 +666,7 @@ def test_upstream_auth():
                 got["auth"] = c.recv(64)
                 c.sendall(b"\x01\x00")
                 got["req"] = c.recv(64)
-                c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00HELLO")
             finally:
                 c.close()
                 srv.close()
@@ -674,11 +674,14 @@ def test_upstream_auth():
         t.start()
         s = sr._connect_upstream(("127.0.0.1", port, "socks"), "93.184.216.34", 443)
         got["ok"] = s is not None
+        got["early_data"] = s.recv(5) if s else b""
         s.close()
         t.join(timeout=3)
         check("SOCKS5 上游认证握手成功",
               got.get("hello", b"").startswith(b"\x05\x02")
               and got.get("auth") == b"\x01\x03bob\x06s3cret" and got.get("ok"), str(got))
+        check("SOCKS CONNECT 响应后的首批隧道数据不丢失",
+              got.get("early_data") == b"HELLO", repr(got.get("early_data")))
     finally:
         sr.RULES.clear()
         sr.RULES.update(saved)
