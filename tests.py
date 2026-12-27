@@ -789,6 +789,8 @@ def test_plain_http_upstream_forwarding():
 def test_upstream_profiles():
     print("== 多上游代理配置与手动选择 ==")
     saved_rules = json.loads(json.dumps(sr.RULES))
+    saved_state = dict(sr.STATE)
+    sr.STATE.clear()
     try:
         sr.RULES["core"] = {"enabled": False}
         sr.RULES["upstream"] = {"enabled": True, "mode": "auto"}
@@ -825,6 +827,8 @@ def test_upstream_profiles():
     finally:
         sr.RULES.clear()
         sr.RULES.update(saved_rules)
+        sr.STATE.clear()
+        sr.STATE.update(saved_state)
 
 
 def test_upstream_auth():
