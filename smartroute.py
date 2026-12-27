@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
-APP_VERSION = "2.5"
+APP_VERSION = "2.5.1"
 # 在线更新清单（只检查、只提示；跟着仓库 main 分支的 update.json 走，发新版时改它即可）
 UPDATE_MANIFEST = "https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json"
 
@@ -809,12 +809,13 @@ if IS_WIN:
                 0, winreg.KEY_ALL_ACCESS
             )
             if old is None:
-                old = {}
+                cur = {}
                 for name in PROXY_KEYS:
                     try:
-                        old[name] = winreg.QueryValueEx(key, name)[0]
+                        cur[name] = winreg.QueryValueEx(key, name)[0]
                     except FileNotFoundError:
-                        old[name] = None
+                        cur[name] = None
+                old = _proxy_origin_values(cur, port)
             # 保留最初快照，但刷新本次接管标记；必须先落盘再改注册表。
             old["__managed__"] = {
                 "AutoConfigURL": url, "ProxyEnable": 1,
@@ -1755,19 +1756,41 @@ def _unregister_listen_port(port):
 
 
 class _ListenPortMixin:
-    """服务真正监听成功后登记端口、关闭时注销，_own_ports() 不必到处硬编码端口。"""
+    """服务真正监听成功后登记端口、关闭时注销，_own_ports() 不必到处硬编码端口。
+
+    Windows 上禁用 SO_REUSEADDR 并改用 SO_EXCLUSIVEADDRUSE：SO_REUSEADDR 允许两个进程
+    同时绑定同一端口（旧版本还在托盘运行、新版又启动时，两个实例各接一部分连接，
+    表现为体检全乱、HTTPS/DoH 时好时坏）。独占绑定后第二个实例会直接绑定失败。
+    """
+    allow_reuse_address = os.name != "nt"
+    _listen_port_registered = False
+
+    def server_bind(self):
+        self._listen_port_registered = False
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
     def server_activate(self):
         super().server_activate()
         try:
             _register_listen_port(self.server_address[1])
+            self._listen_port_registered = True
         except Exception:
             pass
 
     def server_close(self):
-        try:
-            _unregister_listen_port(self.server_address[1])
-        except Exception:
-            pass
+        # 只注销本实例真正监听成功的端口；绑定失败触发的 server_close 不能删掉
+        # 另一个正在监听同一端口的实例登记（否则 _own_ports 丢失，回环防护也会失效）。
+        if getattr(self, "_listen_port_registered", False):
+            try:
+                _unregister_listen_port(self.server_address[1])
+            except Exception:
+                pass
+            self._listen_port_registered = False
         super().server_close()
 
 
@@ -1799,6 +1822,28 @@ def _own_ports():
         except Exception:
             pass
     return ports
+
+
+def _startup_port_busy(port):
+    """启动前探测：目标端口是否已经有别的进程在监听（常见是旧版本 SmartRoute 还在托盘）。"""
+    try:
+        return _tcp_open("127.0.0.1", int(port), 0.4)
+    except Exception:
+        return False
+
+
+def _show_startup_message(text, title="SmartRoute 无法启动"):
+    """启动早期失败时给用户一个可见提示（此时 GUI 还没建好）。"""
+    try:
+        if IS_WIN:
+            ctypes.windll.user32.MessageBoxW(0, str(text), str(title), 0x10)
+            return
+    except Exception:
+        pass
+    try:
+        print(text)
+    except Exception:
+        pass
 
 
 def _is_self(host, port):
@@ -3614,6 +3659,52 @@ def _write_json_atomic(path, data):
             raise
 
 
+def _same_proxy_value(a, b):
+    sa, sb = str(a or "").strip().lower(), str(b or "").strip().lower()
+    return bool(sa) and sa == sb
+
+
+def _points_to_own_proxy(values, own_server=None, own_pac=None):
+    """values 里的代理设置是否就是 SmartRoute 接管后写入的值（own_* 可为单个值或一组值）。"""
+    if not isinstance(values, dict):
+        return False
+
+    def _hit(cur, own):
+        if own is None:
+            return False
+        owns = own if isinstance(own, (tuple, list, set)) else (own,)
+        return any(_same_proxy_value(cur, x) for x in owns)
+
+    return _hit(values.get("ProxyServer"), own_server) or _hit(values.get("AutoConfigURL"), own_pac)
+
+
+def _proxy_origin_values(current, port=None):
+    """把「接管前」读到的注册表值整理成可安全回滚的原始快照。
+
+    如果读到的值已经指向本程序自己的 HTTP 代理 / PAC（典型场景：旧版本实例仍在托盘运行，
+    新版本启动时读到的是旧实例写入的值），绝不能把它当成“用户原始设置”保存——
+    否则退出时会把系统代理恢复到一个已关闭的本机端口，导致整机断网；这里按“原本未设代理”处理。
+    用户自己的其它代理设置（非本程序地址）原样保留。
+    """
+    cur = {k: (current or {}).get(k) for k in
+           ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")}
+    try:
+        p = int(port if port is not None else (globals().get("PROXY_PORT") or DEFAULT_HTTP_PORT))
+    except Exception:
+        p = DEFAULT_HTTP_PORT
+    try:
+        pac_port = int(globals().get("PAC_PORT") or DEFAULT_PAC_PORT)
+    except Exception:
+        pac_port = DEFAULT_PAC_PORT
+    own_srv = ("127.0.0.1:%d" % p, "localhost:%d" % p)
+    own_pac = ("http://127.0.0.1:%d/proxy.pac" % pac_port,
+               "http://localhost:%d/proxy.pac" % pac_port)
+    if _points_to_own_proxy(cur, own_srv, own_pac):
+        return {"AutoConfigURL": None, "ProxyEnable": 0, "ProxyServer": None,
+                "ProxyOverride": cur.get("ProxyOverride")}
+    return cur
+
+
 def _load_proxy_snapshot():
     """读取上次接管前的代理快照；损坏或未知格式不作为恢复依据。"""
     try:
@@ -3634,6 +3725,9 @@ def _load_proxy_snapshot():
                 isinstance(managed.get(k), (str, int))
                 for k in ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")):
             result["__managed__"] = dict(managed)
+            # 纠正旧版本误存的「接管状态当原始值」快照，避免退出时把 8899/PAC 写回注册表
+            if _points_to_own_proxy(result, managed.get("ProxyServer"), managed.get("AutoConfigURL")):
+                result.update({"AutoConfigURL": None, "ProxyEnable": 0, "ProxyServer": None})
         return result
     except FileNotFoundError:
         return None
@@ -4475,7 +4569,6 @@ def _recv_exact(sock, n):
 
 class Socks5Server(_ListenPortMixin, socketserver.ThreadingTCPServer):
     daemon_threads = True
-    allow_reuse_address = True
     request_queue_size = 128
 
 
@@ -4917,13 +5010,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 class ProxyServer(_ListenPortMixin, ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
     request_queue_size = 128
 
 
 class PACServer(_ListenPortMixin, ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
     request_queue_size = 64
 
 
@@ -7932,6 +8023,21 @@ def main():
     except Exception:
         PROXY_PORT = 8899
 
+    # 端口已被占用通常说明另一个 SmartRoute 实例（常见是还留在托盘的旧版本）在运行。
+    # 以前 allow_reuse_address 在 Windows 上会让两个进程同时绑定成功、请求一半一半分流，
+    # 表现为体检乱报、HTTPS/DoH 间歇失败；这里在碰系统代理之前就明确拦住并提示用户。
+    if _startup_port_busy(PROXY_PORT):
+        msg = (
+            "检测到 127.0.0.1:%d 已被占用，SmartRoute 无法启动。\n\n"
+            "通常是因为另一个 SmartRoute 实例仍在运行（常见于旧版本还留在系统托盘）。\n"
+            "请右键任务栏右下角的 SmartRoute 托盘图标 →「退出程序」，\n"
+            "确认退出后再重新打开本程序。\n\n"
+            "本次启动已取消，没有改动你的系统代理设置。"
+        ) % PROXY_PORT
+        log("检测到端口 %d 已被占用（可能已有另一个 SmartRoute 实例在运行），本次启动取消" % PROXY_PORT, "错误")
+        _show_startup_message(msg)
+        return False
+
     # 若上次异常退出留下代理快照，先只恢复仍由本程序持有的注册表项。
     if IS_WIN and _load_proxy_snapshot():
         restore_system_proxy(_load_proxy_snapshot())
@@ -7945,16 +8051,35 @@ def main():
 
     try:
         PROXY_SERVER = ProxyServer(("127.0.0.1", PROXY_PORT), ProxyHandler)
-        threading.Thread(target=PROXY_SERVER.serve_forever, daemon=True).start()
-        log("分流引擎已启动：127.0.0.1:%d" % PROXY_PORT, "自动")
     except Exception as e:
         log("分流引擎启动失败：%s" % e, "警告")
+        _show_startup_message(
+            "分流引擎（127.0.0.1:%d）启动失败：%s\n\n"
+            "端口可能被另一个 SmartRoute 实例或其它程序占用。\n"
+            "请先从托盘退出旧实例或关闭占用端口的程序，再重新打开本程序。" % (PROXY_PORT, e)
+        )
+        return False
+    threading.Thread(target=PROXY_SERVER.serve_forever, daemon=True).start()
+    log("分流引擎已启动：127.0.0.1:%d" % PROXY_PORT, "自动")
 
     try:
-        if PROXY_SERVER is None:
-            raise RuntimeError("本地 HTTP 分流服务未成功监听，拒绝接管系统代理")
         PAC_SERVER = PACServer(("127.0.0.1", PAC_PORT), PACHandler)
-        threading.Thread(target=PAC_SERVER.serve_forever, daemon=True).start()
+    except Exception as e:
+        log("PAC 服务启动失败：%s" % e, "警告")
+        try:
+            PROXY_SERVER.shutdown()
+            PROXY_SERVER.server_close()
+        except Exception:
+            pass
+        PROXY_SERVER = None
+        _show_startup_message(
+            "PAC 服务（127.0.0.1:%d）启动失败：%s\n\n"
+            "通常是另一个 SmartRoute 实例仍在运行。请先从托盘退出旧实例再重试。\n"
+            "本次启动已取消，没有改动你的系统代理设置。" % (PAC_PORT, e)
+        )
+        return False
+    threading.Thread(target=PAC_SERVER.serve_forever, daemon=True).start()
+    try:
         OLD_PROXY = set_system_proxy("http://127.0.0.1:%d/proxy.pac" % PAC_PORT)
         TAKEN["on"] = True
         log("系统代理已接管：PAC + 静态代理 127.0.0.1:%d（浏览器和其它程序都生效）"

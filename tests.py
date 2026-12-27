@@ -2053,6 +2053,95 @@ def test_own_ports_registry():
         sr.SOCKS_SERVER = saved_socks
 
 
+def test_exclusive_port_and_single_instance_guard():
+    print("== 独占端口绑定 / 多实例抢占防护 ==")
+    import os as _os
+    mixin = getattr(sr, "_ListenPortMixin", None)
+    check("_ListenPortMixin 存在", mixin is not None)
+    if mixin is not None:
+        check("Windows 上混入类禁用 SO_REUSEADDR（避免两个进程同时绑定同一端口）",
+              bool(mixin.allow_reuse_address) == (_os.name != "nt"),
+              "allow_reuse_address=%r os=%s" % (mixin.allow_reuse_address, _os.name))
+    busy = getattr(sr, "_startup_port_busy", None)
+    check("提供启动端口占用探测 _startup_port_busy", callable(busy))
+    if not callable(busy):
+        return
+    servers = []
+    port = 0
+    try:
+        s1 = sr.ProxyServer(("127.0.0.1", 0), sr.ProxyHandler)
+        servers.append(s1)
+        port = s1.server_address[1]
+        check("监听中的端口能被启动探测发现", busy(port) is True, "port=%s" % port)
+        for cls, handler in ((sr.ProxyServer, sr.ProxyHandler),
+                             (sr.PACServer, sr.PACHandler),
+                             (sr.Socks5Server, sr.Socks5Handler)):
+            err = None
+            try:
+                s2 = cls(("127.0.0.1", port), handler)
+                servers.append(s2)
+            except OSError as e:
+                err = e
+            check("%s 不能抢占已被占用的端口（第二实例启动即失败）" % cls.__name__,
+                  err is not None, repr(err))
+        # 重复绑定失败不应把第一实例登记的端口误注销
+        check("抢占失败后原实例端口仍在 _own_ports", port in sr._own_ports(), str(sorted(sr._own_ports())))
+    finally:
+        for s in servers:
+            try:
+                s.server_close()
+            except Exception:
+                pass
+    check("端口监听关闭后 _startup_port_busy 恢复 False", bool(port) and busy(port) is False, "port=%s" % port)
+
+
+def test_proxy_snapshot_pollution_guard():
+    print("== 系统代理快照防污染（多实例接管） ==")
+    fn = getattr(sr, "_proxy_origin_values", None)
+    check("提供 _proxy_origin_values 快照净化函数", callable(fn))
+    if not callable(fn):
+        return
+    managed = {"AutoConfigURL": "http://127.0.0.1:8765/proxy.pac", "ProxyEnable": 1,
+               "ProxyServer": "127.0.0.1:8899", "ProxyOverride": "localhost;127.*;192.168.*;<local>"}
+    origin = fn(managed, port=8899)
+    check("读到已指向本程序的代理值时按「原本未设代理」保存",
+          origin.get("ProxyEnable") == 0 and origin.get("ProxyServer") is None
+          and origin.get("AutoConfigURL") is None
+          and origin.get("ProxyOverride") == managed["ProxyOverride"], str(origin))
+    pac_only = dict(managed)
+    pac_only["ProxyServer"] = None
+    origin_pac = fn(pac_only, port=8899)
+    check("仅 PAC 指向本程序时同样净化",
+          origin_pac.get("AutoConfigURL") is None and origin_pac.get("ProxyEnable") == 0,
+          str(origin_pac))
+    user = {"AutoConfigURL": "https://proxy.example/pac", "ProxyEnable": 1,
+            "ProxyServer": "10.0.0.1:8080", "ProxyOverride": "<local>"}
+    origin_user = fn(user, port=8899)
+    check("用户原有的其它代理设置原样保留", origin_user == user, str(origin_user))
+    direct = {"AutoConfigURL": None, "ProxyEnable": 0, "ProxyServer": None, "ProxyOverride": "<local>"}
+    check("原本就是直连时保持原样", fn(direct, port=8899) == direct, str(fn(direct, port=8899)))
+
+    # 旧版本已经写下的污染快照：读取时自动纠正，恢复计划不能把 8899/PAC 写回注册表
+    saved_path = sr.PROXY_BACKUP_PATH
+    tmp = Path(tempfile.mkdtemp(prefix="sr_pollute_"))
+    try:
+        sr.PROXY_BACKUP_PATH = tmp / "proxy_backup.json"
+        sr._save_proxy_snapshot(managed, managed["AutoConfigURL"], managed["ProxyServer"],
+                                managed["ProxyOverride"])
+        loaded = sr._load_proxy_snapshot()
+        check("读取被污染快照时纠正为未设代理",
+              loaded is not None and loaded.get("ProxyEnable") == 0
+              and loaded.get("ProxyServer") is None and loaded.get("AutoConfigURL") is None,
+              str(loaded))
+        plan = sr._proxy_restore_plan(loaded, dict(managed), port=8899)
+        check("恢复计划不会再写入 127.0.0.1:8899 / 本机 PAC",
+              plan.get("ProxyServer") is None and plan.get("AutoConfigURL") is None
+              and plan.get("ProxyEnable") == 0, str(plan))
+    finally:
+        sr.PROXY_BACKUP_PATH = saved_path
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
 if __name__ == "__main__":
     for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
@@ -2073,7 +2162,9 @@ if __name__ == "__main__":
                test_state_atomic_write,
                test_pid_lookup_cache_fix,
                test_websocket_upgrade_forwarding,
-               test_own_ports_registry):
+               test_own_ports_registry,
+               test_exclusive_port_and_single_instance_guard,
+               test_proxy_snapshot_pollution_guard):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
     if FAIL:
