@@ -725,24 +725,20 @@ if IS_WIN:
     def get_proc_name(pid):
         if not pid:
             return "未知进程"
-        now = time.time()
-        with _PID_LOCK:
-            cached = _PID_CACHE.get(pid)
-            if cached and now - cached[1] < 120:
-                return cached[0]
+        # 不按 PID 缓存进程名：Windows 会复用 PID，长 TTL 可能把新进程误识别成旧进程。
         name = "未知进程"
         try:
             h = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
             if h:
-                buf = ctypes.create_unicode_buffer(512)
-                size = DWORD(512)
-                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    name = Path(buf.value).name
-                kernel32.CloseHandle(h)
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        name = Path(buf.value).name
+                finally:
+                    kernel32.CloseHandle(h)
         except Exception:
             pass
-        with _PID_LOCK:
-            _PID_CACHE[pid] = (name, now)
         return name
 
     def list_processes():
