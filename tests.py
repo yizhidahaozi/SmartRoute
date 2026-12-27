@@ -332,7 +332,7 @@ def test_plain_http_upstream_forwarding():
             self.sent += data
 
     saved = (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
-             sr.RULES_ENGINE, sr.socket.create_connection)
+             sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream)
     try:
         target = _Target()
         calls = []
@@ -391,7 +391,7 @@ def test_plain_http_upstream_forwarding():
               socks_wire)
     finally:
         (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
-         sr.RULES_ENGINE, sr.socket.create_connection) = saved
+         sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream) = saved
 
 
 def test_upstream_auth():
