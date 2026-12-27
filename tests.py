@@ -395,6 +395,49 @@ def test_node_switch_rollback_and_stale_upstream():
             setattr(sr, n, v)
 
 
+def test_atomic_rules_save():
+    print("== 规则文件原子保存 ==")
+    import tempfile
+    from pathlib import Path
+    old_path = sr.RULES_PATH
+    old_rules = json.loads(json.dumps(sr.RULES))
+    tmp = Path(tempfile.mkdtemp(prefix="sr_rules_atomic_"))
+    try:
+        sr.RULES_PATH = tmp / "rules.json"
+        sr.RULES.clear()
+        sr.RULES.update({"domain_rules": [{"suffix": "example.com", "action": "proxy"}],
+                         "process_rules": {"demo.exe": "direct"}})
+        sr.save_rules_quiet()
+        data = json.loads(sr.RULES_PATH.read_text(encoding="utf-8"))
+        check("规则 JSON 完整且可解析", data["domain_rules"][0]["suffix"] == "example.com"
+              and data["process_rules"]["demo.exe"] == "direct", str(data))
+        check("原子替换后无残留临时文件",
+              not list(tmp.glob("rules.json.*.tmp")), str(list(tmp.iterdir())))
+        # 多线程并发保存不能留下截断或混合 JSON。
+        errors = []
+        def writer(i):
+            try:
+                sr.RULES["writer_%d" % i] = {"value": i}
+                sr.save_rules_quiet()
+            except Exception as e:
+                errors.append(str(e))
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        final = json.loads(sr.RULES_PATH.read_text(encoding="utf-8"))
+        check("并发保存后 JSON 仍完整", not errors and all(
+            final.get("writer_%d" % i, {}).get("value") == i for i in range(8)),
+            "%s %s" % (errors, final))
+    finally:
+        sr.RULES_PATH = old_path
+        sr.RULES.clear()
+        sr.RULES.update(old_rules)
+        import shutil
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
 def test_update():
     print("== 在线更新：只检查、提示，不自动安装 ==")
     check("版本号比较", sr._ver_tuple("2.10") > sr._ver_tuple("2.2")
@@ -774,6 +817,7 @@ if __name__ == "__main__":
                test_pac, test_subscription, test_helpers, test_log_async,
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,
+               test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
                test_upstream_auth,
