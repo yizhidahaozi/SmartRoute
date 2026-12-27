@@ -813,8 +813,12 @@ if IS_WIN:
                         old[name] = winreg.QueryValueEx(key, name)[0]
                     except FileNotFoundError:
                         old[name] = None
-                # 持久化必须发生在任何注册表写入之前。
-                _save_proxy_snapshot(old, url, static_proxy, BYPASS)
+            # 保留最初快照，但刷新本次接管标记；必须先落盘再改注册表。
+            old["__managed__"] = {
+                "AutoConfigURL": url, "ProxyEnable": 1,
+                "ProxyServer": static_proxy, "ProxyOverride": BYPASS,
+            }
+            _save_proxy_snapshot(old, url, static_proxy, BYPASS)
             winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
             winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, static_proxy)
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
