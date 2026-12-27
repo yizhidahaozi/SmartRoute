@@ -3838,20 +3838,33 @@ class ProxyHandler(BaseHTTPRequestHandler):
         target = None
         TRAFFIC["conn"] += 1
         try:
-            if use_up:
+            if use_up and str(up[2]).lower() == "socks":
+                # SOCKS5 提供的是到目标站点的隧道，HTTP 请求必须使用 origin-form。
+                target = _connect_upstream(up, host, port)
+                req_target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+                proxy_auth = None
+            elif use_up:
+                # 普通 HTTP 代理使用 absolute-form；不能对其发送 CONNECT 隧道。
                 target = socket.create_connection((up[0], int(up[1])), timeout=4)
                 req_target = raw_url
+                user, pw = _upstream_auth(up)
+                proxy_auth = _http_auth_line(user, pw) if user else None
             else:
                 target = socket.create_connection((host, port), timeout=6)
                 req_target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+                proxy_auth = None
             lines = [
                 "%s %s HTTP/1.1" % (self.command, req_target),
                 "Host: %s:%d" % (host, port),
             ]
-            skip = {"host", "proxy-connection", "connection", "keep-alive", "content-length"}
+            # 客户端发来的 Proxy-Authorization 属于本地代理认证域，绝不能泄漏给上游/源站。
+            skip = {"host", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+                    "connection", "keep-alive", "content-length"}
             for k, v in self.headers.items():
                 if k.lower() not in skip:
                     lines.append("%s: %s" % (k, v))
+            if proxy_auth:
+                lines.append(proxy_auth)
             if body:
                 lines.append("Content-Length: %d" % len(body))
             lines.append("Connection: close")
