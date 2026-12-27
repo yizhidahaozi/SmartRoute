@@ -1670,6 +1670,10 @@ def upstream_profiles():
                 "host": host, "port": port, "proto": proto,
                 "auth_user": str(item.get("auth_user") or ""),
                 "auth_pass": str(item.get("auth_pass") or ""),
+                "health": str(item.get("health") or "unknown"),
+                "latency_ms": item.get("latency_ms"),
+                "checked_at": str(item.get("checked_at") or ""),
+                "failures": max(0, int(item.get("failures") or 0)),
             })
         except (TypeError, ValueError):
             continue
@@ -1686,6 +1690,8 @@ def upstream_profiles():
                     "host": host, "port": port, "proto": proto,
                     "auth_user": str(u.get("auth_user") or ""),
                     "auth_pass": str(u.get("auth_pass") or ""),
+                    "health": "unknown", "latency_ms": None,
+                    "checked_at": "", "failures": 0,
                 })
         except (TypeError, ValueError):
             pass
@@ -1703,10 +1709,15 @@ def save_upstream_profile(host, port, proto="http", name=None,
     pid = _upstream_profile_id(host, port, proto)
     u = up_cfg()
     profiles = [p for p in upstream_profiles() if p["id"] != pid]
+    old_profile = next((p for p in upstream_profiles() if p["id"] == pid), {})
     profiles.append({
         "id": pid, "name": str(name or "%s:%d (%s)" % (host, port, proto.upper())),
         "host": host, "port": port, "proto": proto,
         "auth_user": str(auth_user or ""), "auth_pass": str(auth_pass or ""),
+        "health": old_profile.get("health", "unknown"),
+        "latency_ms": old_profile.get("latency_ms"),
+        "checked_at": old_profile.get("checked_at", ""),
+        "failures": old_profile.get("failures", 0),
     })
     u["profiles"] = profiles[:100]
     u["selected_profile"] = pid
@@ -1733,6 +1744,42 @@ def remove_upstream_profile(profile_id):
         u["mode"] = "auto"
         u["host"] = "auto"
         u["http_port"] = 0
+
+
+def update_upstream_profile_health(profile_id, ok, latency_ms=None, detail=""):
+    """持久化上游健康状态；失败计数用于提示，不触发隐式切换。"""
+    u = up_cfg()
+    raw = u.get("profiles") if isinstance(u.get("profiles"), list) else []
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    updated = False
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = _upstream_profile_id(item.get("host"), item.get("port"), item.get("proto", "http"))
+        except (TypeError, ValueError):
+            continue
+        if pid != profile_id:
+            continue
+        item["health"] = "ok" if ok else "bad"
+        item["latency_ms"] = int(latency_ms) if ok and latency_ms is not None else None
+        item["checked_at"] = now
+        item["last_error"] = "" if ok else str(detail or "连接失败")[:180]
+        item["failures"] = 0 if ok else max(0, int(item.get("failures") or 0)) + 1
+        updated = True
+        break
+    if updated:
+        save_rules_quiet()
+    return updated
+
+
+def upstream_health_summary():
+    """按可用性优先、延迟升序返回已检测的上游。"""
+    profiles = upstream_profiles()
+    return sorted(profiles, key=lambda p: (
+        0 if p.get("health") == "ok" else 1 if p.get("health") == "unknown" else 2,
+        p.get("latency_ms") if isinstance(p.get("latency_ms"), int) else 10 ** 9,
+        p["name"].lower()))
 
 
 def get_upstream():
@@ -5540,6 +5587,32 @@ def build_gui(config):
             root.after(0, finish)
         threading.Thread(target=verify_then_switch, daemon=True).start()
 
+    def check_all_profiles():
+        profiles = upstream_profiles()
+        if not profiles:
+            messagebox.showinfo("上游检测", "当前没有已保存的上游代理。")
+            return
+        health_var.set("正在检测 %d 个上游…" % len(profiles))
+        def work():
+            results = []
+            for p in profiles:
+                ok, elapsed, detail = test_upstream_profile(p)
+                update_upstream_profile_health(p["id"], ok, elapsed, detail)
+                results.append((p["name"], ok, elapsed, detail))
+            ordered = upstream_health_summary()
+            def finish():
+                health_var.set("；".join(
+                    "%s %s" % (p["name"],
+                        ("可用 %d ms" % p["latency_ms"]) if p.get("health") == "ok"
+                        else ("失败 %d 次" % p.get("failures", 0) if p.get("health") == "bad" else "未检测"))
+                    for p in ordered[:6]))
+                ok_count = sum(1 for _, ok, _, _ in results if ok)
+                log("上游批量检测完成：%d/%d 可用；当前选择保持不变。" % (ok_count, len(results)),
+                    "自动" if ok_count else "警告")
+                messagebox.showinfo("上游检测完成", "%d/%d 个上游可建立真实隧道。当前上游未自动切换。" % (ok_count, len(results)))
+            root.after(0, finish)
+        threading.Thread(target=work, daemon=True).start()
+
     def test_selected_profile():
         idx = profile_combo.current()
         profiles = upstream_profiles()
@@ -5566,7 +5639,13 @@ def build_gui(config):
         refresh_up()
         log("已从上游列表删除：%s" % p["name"], "自动")
 
+    health_var = tk.StringVar(value="健康状态：尚未检测")
+    health_row = ttk.Frame(up_tab)
+    health_row.pack(anchor="w", fill="x", pady=(6, 0))
+    ttk.Label(health_row, textvariable=health_var, foreground=MUTED,
+              wraplength=680, justify="left").pack(side="left", fill="x", expand=True)
     profile_combo.bind("<<ComboboxSelected>>", on_profile_selected)
+    btn(profile_row, "检测全部", command=check_all_profiles).pack(side="left", padx=(0, 6))
     btn(profile_row, "测试", command=test_selected_profile).pack(side="left", padx=(0, 6))
     btn(profile_row, "删除", kind="danger", command=delete_selected_profile).pack(side="left")
     refresh_profile_combo()
