@@ -5471,7 +5471,7 @@ def build_gui(config):
         if i is None:
             return
         kind, url, _label = items[i]
-        log("从历史记录里选择了：%s" % url[:70], "自动")
+        log("从历史记录里选择了订阅：%s" % _sub_name(url), "自动")
         if kind == "sub":
             link_var.set(url)
             on_subscribe(url)
