@@ -3590,24 +3590,40 @@ def _connect_upstream(up, host, port):
             s.sendall(b"\x05\x02\x00\x02")       # 无认证 或 账号密码
         else:
             s.sendall(b"\x05\x01\x00")
-        head = s.recv(2)
-        if len(head) < 2 or head[0] != 5:
+        head = _recv_exact(s, 2)
+        if not head or head[0] != 5:
             raise RuntimeError("上游 SOCKS 握手失败")
         if head[1] == 2:
             if not user:
                 raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
             s.sendall(_socks_auth_packet(user, pw))
-            ar = s.recv(2)
-            if len(ar) < 2 or ar[1] != 0:
+            ar = _recv_exact(s, 2)
+            if not ar or ar[0] != 1 or ar[1] != 0:
                 raise RuntimeError("上游 SOCKS 账号或密码不对")
         elif head[1] != 0:
             raise RuntimeError("上游 SOCKS 不接受当前的认证方式")
         hb = _idna_bytes(host)
+        if len(hb) > 255:
+            raise RuntimeError("目标域名过长")
         req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack(">H", port)
         s.sendall(req)
-        resp = s.recv(10)
-        if len(resp) < 2 or resp[1] != 0:
+        resp = _recv_exact(s, 4)
+        if not resp or resp[0] != 5 or resp[1] != 0:
             raise RuntimeError("上游 SOCKS 连接失败")
+        atyp = resp[3]
+        if atyp == 1:
+            bound_len = 4
+        elif atyp == 4:
+            bound_len = 16
+        elif atyp == 3:
+            ln = _recv_exact(s, 1)
+            if not ln:
+                raise RuntimeError("上游 SOCKS 响应不完整")
+            bound_len = ln[0]
+        else:
+            raise RuntimeError("上游 SOCKS 返回未知地址类型")
+        if _recv_exact(s, bound_len + 2) is None:
+            raise RuntimeError("上游 SOCKS 响应不完整")
         return s
     target = "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
     req = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n" % (target, target)
@@ -3616,8 +3632,9 @@ def _connect_upstream(up, host, port):
     req += "\r\n"
     s.sendall(req.encode("ascii", "ignore"))
     buf = b""
+    # 逐字节读取 CONNECT 响应头，避免一次 recv 把隧道建立后的首批数据也吞掉。
     while b"\r\n\r\n" not in buf and len(buf) < 8192:
-        chunk = s.recv(2048)
+        chunk = s.recv(1)
         if not chunk:
             break
         buf += chunk
