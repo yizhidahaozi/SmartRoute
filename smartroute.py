@@ -2095,7 +2095,9 @@ def parse_subscription(text):
                 continue
         except Exception:
             continue
-        key = (n.get("proto"), n.get("host"), n.get("port"))
+        # 端点相同不代表节点相同：凭据、传输方式、TLS/Reality 参数不同必须保留。
+        identity = {k: v for k, v in n.items() if k not in ("remark", "link")}
+        key = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if key in seen:
             continue
         seen.add(key)
