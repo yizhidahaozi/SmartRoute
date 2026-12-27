@@ -611,7 +611,7 @@ def test_http_body_framing():
     ambiguous["Content-Length"] = "4"
     raised = False
     try:
-        sr._read_http_request_body(io.BytesIO(b"0\\r\\n\\r\\n"), ambiguous)
+        sr._read_http_request_body(io.BytesIO(b"0\r\n\r\n"), ambiguous)
     except ValueError:
         raised = True
     check("同时出现 Transfer-Encoding 和 Content-Length 时拒绝请求", raised)
@@ -754,7 +754,7 @@ def test_plain_http_upstream_forwarding():
         expect_client_wire = h4.connection.sent
         expect_upstream_wire = expect_target.sent.decode("iso-8859-1", "ignore")
         check("Expect: 100-continue 在读取请求体前响应客户端",
-              expect_client_wire.startswith(b"HTTP/1.1 100 Continue\\r\\n\\r\\n"),
+              expect_client_wire.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"),
               repr(expect_client_wire[:80]))
         check("Expect 请求体完整转发", expect_upstream_wire.endswith("data"), expect_upstream_wire[-80:])
         check("Connection 指定的 hop-by-hop 头不会转发",
