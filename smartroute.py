@@ -3117,25 +3117,31 @@ def test_nodes_real_latency(nodes, timeout=5.0, workers=4, on_result=None):
 RULES_SAVE_LOCK = threading.RLock()
 
 
-def _write_rules_atomic():
-    """在进程内串行化规则保存，并通过同目录原子替换避免半截 JSON。"""
-    RULES_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _write_json_atomic(path, data):
+    """原子写入 JSON 文件，避免程序中断留下半截配置。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with RULES_SAVE_LOCK:
-        payload = json.dumps(RULES, ensure_ascii=False, indent=2)
-        fd, tmp_name = tempfile.mkstemp(prefix=RULES_PATH.name + ".",
-                                        suffix=".tmp", dir=str(RULES_PATH.parent))
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".",
+                                        suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_name, str(RULES_PATH))
+            os.replace(tmp_name, str(path))
         except Exception:
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
             raise
+
+
+def _write_rules_atomic():
+    """在进程内串行化规则保存，并通过同目录原子替换避免半截 JSON。"""
+    _write_json_atomic(RULES_PATH, RULES)
 
 
 def save_rules_quiet():
@@ -3230,8 +3236,12 @@ def factory_reset():
         src = BUNDLED / "rules.json"
         if src.exists() and src.resolve() != RULES_PATH.resolve():
             shutil.copy2(str(src), str(RULES_PATH))
-        elif not RULES_PATH.exists():
-            save_rules_quiet()
+        else:
+            # 源码运行时 BUNDLED 与 BASE 相同，不能把当前已修改的 rules.json
+            # 当作出厂模板；使用内置最小默认配置真正恢复初始状态。
+            defaults = {"default": "auto", "process_rules": {}, "domain_rules": [],
+                        "upstream": {"mode": "auto"}}
+            _write_json_atomic(RULES_PATH, defaults)
     except Exception as e:
         log("恢复出厂失败（写配置）：%s" % e, "错误")
         return False, "恢复失败：%s" % e
