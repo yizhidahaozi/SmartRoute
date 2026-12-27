@@ -814,7 +814,7 @@ if IS_WIN:
                     except FileNotFoundError:
                         old[name] = None
                 # 持久化必须发生在任何注册表写入之前。
-                _save_proxy_snapshot(old)
+                _save_proxy_snapshot(old, url, static_proxy, BYPASS)
             winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
             winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, static_proxy)
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
@@ -3179,8 +3179,14 @@ def _load_proxy_snapshot():
             return None
         if any(v is not None and not isinstance(v, (str, int)) for v in values.values()):
             return None
-        return {k: values.get(k) for k in
-                ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")}
+        result = {k: values.get(k) for k in
+                  ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")}
+        managed = payload.get("managed") if isinstance(payload, dict) else None
+        if isinstance(managed, dict) and all(
+                isinstance(managed.get(k), (str, int))
+                for k in ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")):
+            result["__managed__"] = dict(managed)
+        return result
     except FileNotFoundError:
         return None
     except Exception as e:
@@ -3188,12 +3194,15 @@ def _load_proxy_snapshot():
         return None
 
 
-def _save_proxy_snapshot(values):
-    """原子保存代理快照；失败时向上抛出，阻止系统代理接管。"""
-    payload = {"version": 1, "values": {
-        k: values.get(k) for k in
-        ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
-    }}
+def _save_proxy_snapshot(values, url, static_proxy, bypass):
+    """原子保存原值及本次接管标记；失败时阻止系统代理接管。"""
+    payload = {
+        "version": 1,
+        "values": {k: values.get(k) for k in
+                   ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")},
+        "managed": {"AutoConfigURL": url, "ProxyEnable": 1,
+                    "ProxyServer": static_proxy, "ProxyOverride": bypass},
+    }
     _write_json_atomic(PROXY_BACKUP_PATH, payload)
 
 
@@ -3211,7 +3220,7 @@ def _clear_proxy_snapshot():
 def _proxy_restore_plan(snapshot, current, port=8899,
                         pac_url="http://127.0.0.1:8765/proxy.pac", bypass=""):
     """只返回当前值仍与 SmartRoute 接管值一致的注册表项，保护用户后续修改。"""
-    expected = {
+    expected = snapshot.get("__managed__") or {
         "AutoConfigURL": pac_url,
         "ProxyEnable": 1,
         "ProxyServer": "127.0.0.1:%d" % int(port),
