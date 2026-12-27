@@ -2586,27 +2586,23 @@ def core_running():
 
 
 def _core_matches(node):
-    """内核正在跑，且当前 config.json 就是给这个节点生成的 → 不必重启。
-    看护线程、换节点、订阅刷新可能先后都喊 start_core，没有这道闸门
-    就会把同一个节点反复杀起重起，连接一直被打断。"""
+    """比较完整的节点出口配置，避免同 host/port 但凭据或传输参数不同被误判为同一节点。"""
     if not core_running():
         return False
-    host = str((node or {}).get("host") or "")
-    port = int((node or {}).get("port") or 0)
-    if not host or not port:
-        return False
     try:
-        c = json.loads((CORE_DIR / "config.json").read_text(encoding="utf-8"))
-        ob = (c.get("outbounds") or [{}])[0]
-        st = ob.get("settings") or {}
-        for key in ("vnext", "servers"):
-            srv = (st.get(key) or [{}])
-            if srv and str(srv[0].get("address") or "") == host \
-               and int(srv[0].get("port") or 0) == port:
-                return True
+        current = json.loads((CORE_DIR / "config.json").read_text(encoding="utf-8"))
+        inbounds = current.get("inbounds") or []
+        ports = {x.get("tag"): int(x.get("port") or 0) for x in inbounds}
+        http_port = ports.get("http-in")
+        socks_port = ports.get("socks-in")
+        if not http_port or not socks_port:
+            return False
+        expected = build_xray_config(node or {}, http_port, socks_port)
+        current_out = (current.get("outbounds") or [{}])[0]
+        expected_out = (expected.get("outbounds") or [{}])[0]
+        return current_out == expected_out
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _read_tail(path, n=6):
