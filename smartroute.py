@@ -803,7 +803,7 @@ if IS_WIN:
         try:
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
                 0, winreg.KEY_ALL_ACCESS
             )
             if old is None:
@@ -852,7 +852,7 @@ if IS_WIN:
             current = {}
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
                 0, winreg.KEY_ALL_ACCESS
             )
             for name in PROXY_KEYS:
@@ -7114,7 +7114,7 @@ def main():
         print("SmartRoute 已在运行，本次启动已取消。")
         return False
 
-    # 若上次异常退出留下代理快照，先只恢复仍由本程序持有的注册表项。\n    if IS_WIN and _load_proxy_snapshot():\n        restore_system_proxy(_load_proxy_snapshot())\n\n    _ensure_data("rules.json")
+        _ensure_data("rules.json")
     _ensure_data("china_ip_list.txt")
     _migrate_legacy_assets()
     _migrate_legacy_logs()
@@ -7147,6 +7147,10 @@ def main():
         PROXY_PORT = int(RULES.get("listen", {}).get("http", "127.0.0.1:8899").split(":")[-1])
     except Exception:
         PROXY_PORT = 8899
+
+    # 若上次异常退出留下代理快照，先只恢复仍由本程序持有的注册表项。
+    if IS_WIN and _load_proxy_snapshot():
+        restore_system_proxy(_load_proxy_snapshot())
 
     lang_cfg()                 # 界面语言（zh 默认 / en）
     RULES_ENGINE = RuleEngine(RULES)
