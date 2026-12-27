@@ -365,8 +365,45 @@ IPLIST_PATH = BASE / "china_ip_list.txt"
 LOG_DIR = BASE / "日志"                 # 日志统一放这里：router.log / .old / 清空时的快照
 LOG_PATH = LOG_DIR / "router.log"
 STATE_PATH = BASE / "smartroute_state.json"
+PROXY_BACKUP_PATH = BASE / ".smartroute_proxy_backup.json"
 BACKUP_DIR = BASE / "备份"              # 只放配置快照 rules_*.json
 ICON_NAME = "smartroute.ico"
+INSTANCE_LOCK_PATH = BASE / ".smartroute.lock"
+_INSTANCE_LOCK_HANDLE = None
+
+
+def acquire_instance_lock():
+    """跨平台单实例文件锁；锁由操作系统在进程退出时自动释放。"""
+    global _INSTANCE_LOCK_HANDLE
+    if _INSTANCE_LOCK_HANDLE is not None:
+        return True
+    try:
+        INSTANCE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(INSTANCE_LOCK_PATH, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                handle.close()
+                return False
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                handle.close()
+                return False
+        _INSTANCE_LOCK_HANDLE = handle
+        return True
+    except Exception as e:
+        log("单实例锁创建失败：%s" % e, "错误")
+        return False
 
 
 def _ensure_data(filename):
@@ -389,7 +426,9 @@ def _ensure_data(filename):
 _log_queue = queue.Queue()
 _disk_queue = queue.Queue()        # 待落盘的日志行，由后台线程批量写，不占转发线程
 _log_lock = threading.Lock()       # 保护 LOG_LINES
+_log_enqueue_lock = threading.Lock()  # 保证 flush barrier 与 log 入队顺序
 _log_file_lock = threading.Lock()  # 保护日志文件写入与滚动
+_LOG_FLUSH_MARKER = object()
 _log_writer = [None]
 LOG_LINES = []
 LOG_MAX_BYTES = 4 * 1024 * 1024   # 日志超过 4MB 滚动一次，只留上一份
@@ -421,18 +460,29 @@ def _log_writer_loop():
                 chunk.append(_disk_queue.get_nowait())
             except queue.Empty:
                 break
-        data = "\n".join(chunk) + "\n"
+        barriers = [item[1] for item in chunk
+                    if isinstance(item, tuple) and len(item) == 2
+                    and item[0] is _LOG_FLUSH_MARKER]
+        lines = [item for item in chunk
+                 if not (isinstance(item, tuple) and len(item) == 2
+                         and item[0] is _LOG_FLUSH_MARKER)]
         try:
-            with _log_file_lock:
-                LOG_DIR.mkdir(parents=True, exist_ok=True)
-                with open(LOG_PATH, "a", encoding="utf-8") as f:
-                    f.write(data)
-                _log_bytes[0] += len(data.encode("utf-8"))
-                if _log_bytes[0] > LOG_MAX_BYTES:
-                    _log_bytes[0] = 0
-                    _roll_log()
+            if lines:
+                data = "\n".join(lines) + "\n"
+                with _log_file_lock:
+                    LOG_DIR.mkdir(parents=True, exist_ok=True)
+                    with open(LOG_PATH, "a", encoding="utf-8") as f:
+                        f.write(data)
+                    _log_bytes[0] += len(data.encode("utf-8"))
+                    if _log_bytes[0] > LOG_MAX_BYTES:
+                        _log_bytes[0] = 0
+                        _roll_log()
         except Exception:
             pass
+        finally:
+            # barrier 只会在它之前入队的日志写入尝试结束后释放。
+            for event in barriers:
+                event.set()
 
 
 def _ensure_log_writer():
@@ -445,25 +495,24 @@ def _ensure_log_writer():
 
 
 def flush_log_disk(timeout=1.0):
-    """尽量把排队中的日志写完（清空日志 / 恢复出厂 / 退出前用）"""
-    end = time.time() + timeout
-    while time.time() < end:
-        if _disk_queue.empty():
-            time.sleep(0.06)
-            if _disk_queue.empty():
-                return
-        time.sleep(0.02)
+    """等待 barrier 前的日志完成落盘尝试；超时返回 False。"""
+    event = threading.Event()
+    with _log_enqueue_lock:
+        _ensure_log_writer()
+        _disk_queue.put((_LOG_FLUSH_MARKER, event))
+    return event.wait(max(0.0, float(timeout)))
 
 
 def log(msg, level="信息"):
     line = "[%s] [%s] %s" % (time.strftime("%H:%M:%S"), level, msg)
-    with _log_lock:
-        LOG_LINES.append(line)
-        if len(LOG_LINES) > 3000:
-            del LOG_LINES[:-1500]
-    _ensure_log_writer()
-    _disk_queue.put(line)
-    _log_queue.put(line)
+    with _log_enqueue_lock:
+        with _log_lock:
+            LOG_LINES.append(line)
+            if len(LOG_LINES) > 3000:
+                del LOG_LINES[:-1500]
+        _ensure_log_writer()
+        _disk_queue.put(line)
+        _log_queue.put(line)
 
 
 def _prune_backups(keep=15):
@@ -689,24 +738,20 @@ if IS_WIN:
     def get_proc_name(pid):
         if not pid:
             return "未知进程"
-        now = time.time()
-        with _PID_LOCK:
-            cached = _PID_CACHE.get(pid)
-            if cached and now - cached[1] < 120:
-                return cached[0]
+        # 不按 PID 缓存进程名：Windows 会复用 PID，长 TTL 可能把新进程误识别成旧进程。
         name = "未知进程"
         try:
             h = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
             if h:
-                buf = ctypes.create_unicode_buffer(512)
-                size = DWORD(512)
-                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    name = Path(buf.value).name
-                kernel32.CloseHandle(h)
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        name = Path(buf.value).name
+                finally:
+                    kernel32.CloseHandle(h)
         except Exception:
             pass
-        with _PID_LOCK:
-            _PID_CACHE[pid] = (name, now)
         return name
 
     def list_processes():
@@ -747,17 +792,68 @@ if IS_WIN:
         return False
 
     def set_system_proxy(url, static_proxy=None):
-        """接管系统代理：PAC 自动配置 + 静态代理双写。
-        PAC 只对浏览器等 WinINET 程序生效，静态代理才能覆盖
-        Electron / Java / Qt / 命令行 / 游戏等只读 ProxyServer 的程序。
-        返回原配置（已滤掉本程序自己的值），供恢复时精确还原。"""
-        old = dict((k, None) for k in PROXY_KEYS)
+        """先持久化原代理快照，再接管；快照写入失败时绝不修改注册表。"""
         if not IS_WIN:
-            return old
+            return dict((k, None) for k in PROXY_KEYS)
         port = globals().get("PROXY_PORT", 8899)
         if static_proxy is None:
             static_proxy = "127.0.0.1:%d" % port
+        old = _load_proxy_snapshot()
+        key = None
         try:
+            key = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                0, winreg.KEY_ALL_ACCESS
+            )
+            if old is None:
+                old = {}
+                for name in PROXY_KEYS:
+                    try:
+                        old[name] = winreg.QueryValueEx(key, name)[0]
+                    except FileNotFoundError:
+                        old[name] = None
+            # 保留最初快照，但刷新本次接管标记；必须先落盘再改注册表。
+            old["__managed__"] = {
+                "AutoConfigURL": url, "ProxyEnable": 1,
+                "ProxyServer": static_proxy, "ProxyOverride": BYPASS,
+            }
+            _save_proxy_snapshot(old, url, static_proxy, BYPASS)
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
+            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, static_proxy)
+            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+            winreg.CloseKey(key)
+            key = None
+            wininet.InternetSetOptionW(None, 39, None, 0)
+            wininet.InternetSetOptionW(None, 37, None, 0)
+            return old
+        except Exception as e:
+            if key is not None:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+                key = None
+            try:
+                restore_system_proxy(old)
+            except Exception as rollback_error:
+                log("系统代理写入失败且回滚失败：%s" % rollback_error, "错误")
+            log("设置系统代理失败：%s" % e, "警告")
+            raise RuntimeError("设置系统代理失败：%s" % e)
+
+    def restore_system_proxy(old):
+        """仅恢复仍保持 SmartRoute 接管值的注册表项，避免覆盖用户后来修改的项目。"""
+        if not IS_WIN:
+            return True
+        if not old:
+            old = _load_proxy_snapshot()
+        if not old:
+            return True
+        port = globals().get("PROXY_PORT", 8899)
+        key = None
+        try:
+            current = {}
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
                 r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -765,60 +861,45 @@ if IS_WIN:
             )
             for name in PROXY_KEYS:
                 try:
-                    v = winreg.QueryValueEx(key, name)[0]
-                except Exception:
-                    continue
-                old[name] = None if _own_value(name, v, port) else v
-            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
-            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, static_proxy)
-            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-            winreg.CloseKey(key)
-            wininet.InternetSetOptionW(None, 39, None, 0)  # SETTINGS_CHANGED
-            wininet.InternetSetOptionW(None, 37, None, 0)  # REFRESH
-        except Exception as e:
-            log("设置系统代理失败：%s" % e, "警告")
-        return old
-
-    def restore_system_proxy(old):
-        if not IS_WIN or not old:
-            return
-        port = globals().get("PROXY_PORT", 8899)
-        old = dict((k, old.get(k)) for k in PROXY_KEYS)
-        for name in PROXY_KEYS:
-            if _own_value(name, old[name], port):
-                old[name] = None
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                0, winreg.KEY_ALL_ACCESS
+                    current[name] = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    current[name] = None
+            plan = _proxy_restore_plan(
+                old, current, port, "http://127.0.0.1:8765/proxy.pac", BYPASS
             )
-            if old["AutoConfigURL"] is None:
-                try:
-                    winreg.DeleteValue(key, "AutoConfigURL")
-                except Exception:
-                    pass
-            else:
-                winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, old["AutoConfigURL"])
-            if old["ProxyServer"] is None:
-                try:
-                    winreg.DeleteValue(key, "ProxyServer")
-                except Exception:
-                    pass
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-            else:
-                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, old["ProxyServer"])
-            if old["ProxyOverride"] is not None:
-                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, old["ProxyOverride"])
-            if old["ProxyEnable"] is not None and old["ProxyServer"] is not None:
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, old["ProxyEnable"])
+            if not plan:
+                winreg.CloseKey(key)
+                key = None
+                _clear_proxy_snapshot()
+                log("系统代理已不是 SmartRoute 接管状态，保留当前设置")
+                return False
+            for name, value in plan.items():
+                if value is None:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    value_type = winreg.REG_DWORD if name == "ProxyEnable" else winreg.REG_SZ
+                    winreg.SetValueEx(key, name, 0, value_type, value)
             winreg.CloseKey(key)
+            key = None
             wininet.InternetSetOptionW(None, 39, None, 0)
             wininet.InternetSetOptionW(None, 37, None, 0)
+            if not _clear_proxy_snapshot():
+                log("系统代理已恢复，但原始快照清理失败；下次启动将再次核对", "警告")
             log("已恢复原来的系统代理设置")
+            return True
         except Exception as e:
             log("恢复系统代理失败：%s" % e, "警告")
+            return False
+        finally:
+            if key is not None:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+
 
 
 def read_system_proxy():
@@ -986,6 +1067,9 @@ def _doh_resolve(host, cfg=None, timeout=3.5):
     try:
         ipaddress.ip_address(doh_host)
     except ValueError:
+        # 不经本地代理时，DoH 服务器域名本身也不能交给系统 DNS 解析。
+        if not cfg.get("via_proxy", True):
+            return None
         if doh_host.lower() == host.lower():
             return None          # 避免解析 DoH 服务器自己时递归
     try:
@@ -1060,9 +1144,11 @@ class RuleEngine:
                 return cached[0]
         ip = None
         dcfg = self.raw.get("dns") if isinstance(self.raw, dict) else None
-        if isinstance(dcfg, dict) and dcfg.get("safe"):
-            ip = _doh_resolve(host, dcfg)   # 安全 DNS：经代理 DoH 解析，失败自动回退系统 DNS
-        if not ip:
+        safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+        if safe_dns:
+            # 安全 DNS 模式必须 fail-closed；DoH 不可用时不能偷偷查询系统 DNS。
+            ip = _doh_resolve(host, dcfg)
+        else:
             for fam in (socket.AF_INET, socket.AF_INET6):
                 try:
                     infos = socket.getaddrinfo(host, None, fam)
@@ -1137,34 +1223,62 @@ def _tcp_open(host, port, timeout=0.5):
 
 
 def test_upstream(host, port, mode="http"):
+    """轻量协议识别；407 仅代表代理存在，不代表可直接使用。"""
+    s = None
     try:
         s = socket.create_connection((host, port), timeout=1.2)
         s.settimeout(1.2)
         if mode == "socks":
             s.sendall(b"\x05\x01\x00")
-            head = s.recv(2)
-            s.close()
-            return len(head) >= 2 and head[0] == 5 and head[1] in (0, 2)
+            head = _recv_exact(s, 2)
+            return bool(head and head[0] == 5 and head[1] in (0, 2))
         req = ("CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n"
                "Proxy-Connection: Keep-Alive\r\n\r\n")
-        s.sendall(req.encode("ascii", "ignore"))
-        buf = b""
+        s.sendall(req.encode("ascii"))
+        buf = bytearray()
         while b"\r\n\r\n" not in buf and len(buf) < 8192:
-            chunk = s.recv(2048)
+            chunk = s.recv(1024)
             if not chunk:
                 break
-            buf += chunk
-        s.close()
-        if not buf.startswith(b"HTTP/"):
+            buf.extend(chunk)
+        first = bytes(buf).split(b"\r\n", 1)[0]
+        parts = first.split()
+        if not first.startswith(b"HTTP/") or len(parts) < 2:
             return False
-        status = buf.split(b"\r\n", 1)[0]
-        for code in (b" 200", b" 407", b" 403", b" 502", b" 503", b" 301", b" 302"):
-            if code in status:
-                return True
-        return False
+        try:
+            status = int(parts[1])
+        except ValueError:
+            return False
+        return status in (200, 407)
     except Exception:
         return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
 
+
+def test_upstream_profile(profile, timeout=4):
+    """验证指定配置能否建立真实 CONNECT 隧道，使用该配置独立的认证信息。"""
+    up = (str(profile.get("host") or ""), int(profile.get("port") or 0),
+          str(profile.get("proto") or "http").lower())
+    auth = (str(profile.get("auth_user") or ""), str(profile.get("auth_pass") or ""))
+    started = time.monotonic()
+    sock = None
+    try:
+        sock = _connect_upstream(up, "1.1.1.1", 443, auth_override=auth)
+        elapsed = int((time.monotonic() - started) * 1000)
+        return True, elapsed, "CONNECT 隧道建立成功"
+    except Exception as e:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return False, elapsed, str(e)[:180]
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 def arp_hosts():
     hosts = []
@@ -1216,6 +1330,7 @@ def scan_upstream(quick=False):
     if last_port and int(last_port) not in ports:
         ports.insert(0, int(last_port))
     found = None
+    found_list = []
     try:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         tasks = []
@@ -1226,12 +1341,35 @@ def scan_upstream(quick=False):
                         continue  # 别把自己的端口当上游
                     tasks.append(pool.submit(_probe, h, p))
             for fut in as_completed(tasks):
-                r = fut.result()
-                if r:
-                    found = r
-                    break
-    except Exception:
-        pass
+                try:
+                    candidate = fut.result()
+                except Exception:
+                    candidate = None
+                if candidate and not any(
+                        x[0] == candidate[0] and int(x[1]) == int(candidate[1])
+                        for x in found_list):
+                    found_list.append(candidate)
+        found_list.sort(key=lambda x: (0 if x[0] == last and int(x[1]) == int(last_port or 0) else 1,
+                                       str(x[0]), int(x[1])))
+        found = found_list[0] if found_list else None
+        if found_list:
+            u = up_cfg()
+            existing = upstream_profiles()
+            known = {p["id"] for p in existing}
+            for host, port, proto in found_list:
+                pid = _upstream_profile_id(host, port, proto)
+                if pid not in known:
+                    existing.append({
+                        "id": pid, "name": "%s:%d (%s)" % (host, port, proto.upper()),
+                        "host": host, "port": int(port), "proto": proto,
+                        "auth_user": "", "auth_pass": "",
+                    })
+                    known.add(pid)
+            u["profiles"] = existing[:100]
+            save_rules_quiet()
+            log("局域网扫描发现 %d 个上游代理，可在上游列表中手动选择" % len(found_list), "自动")
+    except Exception as e:
+        log("扫描上游代理时发生错误：%s" % e, "警告")
     if found:
         # 同一个上游 60 秒内重复发现就不刷日志了（启动会连扫好几次）
         same = (STATE.get("last_good") == found[0]
@@ -1246,6 +1384,14 @@ def scan_upstream(quick=False):
         if not same:
             log("已自动发现上游：%s:%d（%s）" % (found[0], found[1], found[2]), "自动")
     else:
+        # 旧的 last_good 已经在完整扫描中失效，不能继续作为「可信历史值」使用。
+        if STATE.get("last_good"):
+            STATE["last_good"] = None
+            STATE["port"] = None
+            STATE["mode"] = None
+            STATE["ts"] = 0
+            save_state(STATE)
+            log("上次记录的上游已失效，已清除缓存地址", "警告")
         log("未发现可用上游代理，境外网站将暂时直连", "警告")
     return found
 
@@ -1490,7 +1636,150 @@ def up_cfg():
     u.setdefault("enabled", True)     # 上游总开关
     u.setdefault("mode", "auto")      # auto / manual
     u.setdefault("allow_fallback", True)  # 上游不通时是否允许直连（关掉=拦截，不暴露真实 IP）
+    u.setdefault("profiles", [])
+    u.setdefault("selected_profile", "")
     return u
+
+
+def _upstream_profile_id(host, port, proto):
+    return "%s|%s|%s" % (str(host).strip().lower(), int(port), str(proto).lower())
+
+
+def upstream_profiles():
+    """返回已保存的上游代理列表，并兼容旧版单个手动上游配置。"""
+    u = up_cfg()
+    raw = u.get("profiles")
+    if not isinstance(raw, list):
+        raw = []
+    result, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            host = str(item.get("host") or "").strip()
+            port = int(item.get("port") or 0)
+            proto = str(item.get("proto") or "http").lower()
+            if not host or not 1 <= port <= 65535 or proto not in ("http", "socks"):
+                continue
+            pid = _upstream_profile_id(host, port, proto)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            result.append({
+                "id": pid, "name": str(item.get("name") or "%s:%d" % (host, port)),
+                "host": host, "port": port, "proto": proto,
+                "auth_user": str(item.get("auth_user") or ""),
+                "auth_pass": str(item.get("auth_pass") or ""),
+                "health": str(item.get("health") or "unknown"),
+                "latency_ms": item.get("latency_ms"),
+                "checked_at": str(item.get("checked_at") or ""),
+                "failures": max(0, int(item.get("failures") or 0)),
+            })
+        except (TypeError, ValueError):
+            continue
+    # 旧版手动上游迁移为一个可选配置，不丢失已有认证字段。
+    if u.get("mode") == "manual" and u.get("host"):
+        try:
+            host = str(u["host"]).strip()
+            port = int(u.get("http_port") or 10809)
+            proto = str(u.get("proto") or "http").lower()
+            pid = _upstream_profile_id(host, port, proto)
+            if pid not in seen and proto in ("http", "socks") and 1 <= port <= 65535:
+                result.insert(0, {
+                    "id": pid, "name": "%s:%d" % (host, port),
+                    "host": host, "port": port, "proto": proto,
+                    "auth_user": str(u.get("auth_user") or ""),
+                    "auth_pass": str(u.get("auth_pass") or ""),
+                    "health": "unknown", "latency_ms": None,
+                    "checked_at": "", "failures": 0,
+                })
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def save_upstream_profile(host, port, proto="http", name=None,
+                          auth_user="", auth_pass=""):
+    """新增或更新一个上游配置；相同端点更新认证信息而不重复创建。"""
+    host = str(host or "").strip()
+    port = int(port)
+    proto = str(proto or "http").lower()
+    if not host or not 1 <= port <= 65535 or proto not in ("http", "socks"):
+        raise ValueError("上游地址、端口或协议无效")
+    pid = _upstream_profile_id(host, port, proto)
+    u = up_cfg()
+    profiles = [p for p in upstream_profiles() if p["id"] != pid]
+    old_profile = next((p for p in upstream_profiles() if p["id"] == pid), {})
+    profiles.append({
+        "id": pid, "name": str(name or "%s:%d (%s)" % (host, port, proto.upper())),
+        "host": host, "port": port, "proto": proto,
+        "auth_user": str(auth_user or ""), "auth_pass": str(auth_pass or ""),
+        "health": old_profile.get("health", "unknown"),
+        "latency_ms": old_profile.get("latency_ms"),
+        "checked_at": old_profile.get("checked_at", ""),
+        "failures": old_profile.get("failures", 0),
+    })
+    u["profiles"] = profiles[:100]
+    u["selected_profile"] = pid
+    u.update({"mode": "profile", "host": host, "http_port": port, "proto": proto})
+    return pid
+
+
+def select_upstream_profile(profile_id):
+    u = up_cfg()
+    for p in upstream_profiles():
+        if p["id"] == profile_id:
+            u.update({"mode": "profile", "selected_profile": p["id"],
+                      "host": p["host"], "http_port": p["port"], "proto": p["proto"],
+                      "auth_user": p["auth_user"], "auth_pass": p["auth_pass"]})
+            return p
+    raise ValueError("找不到指定的上游配置")
+
+
+def remove_upstream_profile(profile_id):
+    u = up_cfg()
+    u["profiles"] = [p for p in upstream_profiles() if p["id"] != profile_id]
+    if u.get("selected_profile") == profile_id:
+        u["selected_profile"] = ""
+        u["mode"] = "auto"
+        u["host"] = "auto"
+        u["http_port"] = 0
+
+
+def update_upstream_profile_health(profile_id, ok, latency_ms=None, detail=""):
+    """持久化上游健康状态；失败计数用于提示，不触发隐式切换。"""
+    u = up_cfg()
+    raw = u.get("profiles") if isinstance(u.get("profiles"), list) else []
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    updated = False
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = _upstream_profile_id(item.get("host"), item.get("port"), item.get("proto", "http"))
+        except (TypeError, ValueError):
+            continue
+        if pid != profile_id:
+            continue
+        item["health"] = "ok" if ok else "bad"
+        item["latency_ms"] = int(latency_ms) if ok and latency_ms is not None else None
+        item["checked_at"] = now
+        item["last_error"] = "" if ok else str(detail or "连接失败")[:180]
+        item["failures"] = 0 if ok else max(0, int(item.get("failures") or 0)) + 1
+        updated = True
+        break
+    if updated:
+        save_rules_quiet()
+    return updated
+
+
+def upstream_health_summary():
+    """按可用性优先、延迟升序返回已检测的上游。"""
+    profiles = upstream_profiles()
+    return sorted(profiles, key=lambda p: (
+        0 if p.get("health") == "ok" else 1 if p.get("health") == "unknown" else 2,
+        p.get("latency_ms") if isinstance(p.get("latency_ms"), int) else 10 ** 9,
+        p["name"].lower()))
 
 
 def get_upstream():
@@ -1512,6 +1801,13 @@ def get_upstream():
     if not u.get("enabled", True):
         return None
 
+    if u.get("mode") == "profile" and u.get("selected_profile"):
+        for profile in upstream_profiles():
+            if profile["id"] == u.get("selected_profile"):
+                up = (profile["host"], profile["port"], profile["proto"])
+                if not _is_self(up[0], up[1]):
+                    return up
+                return None
     if u.get("mode", "auto") == "manual" and u.get("host"):
         up = (u["host"], int(u.get("http_port") or 10809), str(u.get("proto") or "http").lower())
         if not _is_self(up[0], up[1]):
@@ -1541,7 +1837,8 @@ def upstream_text():
     up = get_upstream()
     if up:
         kind = {"http": L("HTTP 代理"), "socks": L("SOCKS 代理")}.get(str(up[2]).lower(), up[2])
-        extra = L("手动固定") if u.get("mode") == "manual" else L("自动扫描")
+        extra = (L("手动固定") if u.get("mode") == "manual" else
+                 L("手动选择") if u.get("mode") == "profile" else L("自动扫描"))
         return L("%s:%s（%s · %s）") % (up[0], up[1], kind, extra)
     return (L("未发现可用上游（已拦截，不会直连）") if leak_blocked()
             else L("未发现可用上游，境外网站暂时直连"))
@@ -1670,15 +1967,22 @@ def build_pac():
         tail = "PROXY 127.0.0.1:%d" % port
     else:
         tail = "PROXY 127.0.0.1:%d; DIRECT" % port
+    dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+    safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+    # safe DNS 模式不让 PAC 把普通主机名绕过本地代理，否则浏览器会自行查询系统 DNS。
+    local_rule = ('if (host === "localhost" || host === "127.0.0.1") return "DIRECT";'
+                  if safe_dns else
+                  'if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";')
     return ("""function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  if (isInNet(host, "10.0.0.0", "255.0.0.0")) return "DIRECT";
-  if (isInNet(host, "172.16.0.0", "255.240.0.0")) return "DIRECT";
-  if (isInNet(host, "192.168.0.0", "255.255.0.0")) return "DIRECT";
-  if (isInNet(host, "169.254.0.0", "255.255.0.0")) return "DIRECT";
+  %s
+  var isIPv4 = /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host);
+  if (isIPv4 && (isInNet(host, "10.0.0.0", "255.0.0.0") ||
+                 isInNet(host, "172.16.0.0", "255.240.0.0") ||
+                 isInNet(host, "192.168.0.0", "255.255.0.0") ||
+                 isInNet(host, "169.254.0.0", "255.255.0.0"))) return "DIRECT";
   return "%s";
 }
-""" % tail).encode("utf-8")
+""" % (local_rule, tail)).encode("utf-8")
 
 
 def _port_free(port):
@@ -1722,40 +2026,19 @@ def _proc_exe_path(pid):
 
 
 def reap_stale_core():
-    """清理本目录下所有 xray 残留。
-    程序被强杀（任务管理器 / 崩溃）时旧内核会变孤儿，而两个内核读的是同一份
-    config.json：新的被迫顺延到 20810，旧的还占着 20809 在旧配置上乱跑。
-    只清 core.pid 里那一个不够，必须按可执行文件路径全扫一遍。
-    只认本程序目录里的 xray，绝不碰别人的 v2rayN。"""
-    killed = []
-    try:
-        me = os.getpid()
-        for name, pid in list_processes():
-            if str(name).lower() != "xray.exe" or int(pid) == me:
-                continue
-            exe = _proc_exe_path(pid)
-            if not exe:
-                continue
-            try:
-                parent = Path(exe).parent.resolve()
-            except Exception:
-                continue
-            if parent in (BASE.resolve(), CORE_DIR.resolve()):
-                killed.append(int(pid))
-    except Exception:
-        pass
-    for pid in killed:
-        try:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                           capture_output=True, creationflags=CREATE_NO_WINDOW)
-            log("已清理残留内核进程（PID %d）" % pid, "自动")
-        except Exception:
-            pass
+    """清理失效 PID 标记；不按进程名或可执行文件路径批量终止进程。
+
+    core.pid 只记录 PID，无法证明该 PID 仍是本程序创建的进程（可能已被系统
+    回收并复用）。为避免误杀用户手动启动的 Xray 或同目录其它实例，孤儿进程
+    不在这里强制结束；端口探测会为新内核选择可用端口。
+    """
     pid_file = CORE_DIR / "core.pid"
     try:
         pid_file.unlink()
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        log("清理旧内核 PID 标记失败：%s" % e, "警告")
 
 
 def _b64d(s):
@@ -1899,7 +2182,8 @@ def parse_share_link(raw):
     for pre, proto in (("socks5://", "socks"), ("socks://", "socks"), ("http://", "http")):
         if low.startswith(pre):
             u = urlparse(s)
-            n = _node_base(proto, unquote(u.fragment or ""), u.hostname or "", u.port or 1080)
+            default_port = 1080 if proto == "socks" else 8080
+            n = _node_base(proto, unquote(u.fragment or ""), u.hostname or "", u.port or default_port)
             if u.username:
                 n["pass"] = unquote(u.username) + ":" + unquote(u.password or "")
             if not n["host"]:
@@ -2043,7 +2327,9 @@ def parse_subscription(text):
                 continue
         except Exception:
             continue
-        key = (n.get("proto"), n.get("host"), n.get("port"))
+        # 端点相同不代表节点相同：凭据、传输方式、TLS/Reality 参数不同必须保留。
+        identity = {k: v for k, v in n.items() if k not in ("remark", "link")}
+        key = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if key in seen:
             continue
         seen.add(key)
@@ -2126,9 +2412,9 @@ def hist_items():
 
 def _sub_name(url):
     try:
-        return urlparse(url).hostname or url
+        return urlparse(url).hostname or "未知订阅"
     except Exception:
-        return url
+        return "未知订阅"
 
 
 def _link_brief(url):
@@ -2136,7 +2422,10 @@ def _link_brief(url):
         n = parse_share_link(url)
         return "%s %s:%s" % (str(n.get("proto") or "").upper(), n.get("host"), n.get("port"))
     except Exception:
-        return url[:48]
+        try:
+            return urlparse(url).hostname or "未知节点"
+        except Exception:
+            return "未知节点"
 
 
 def pool_set(nodes, keep_current=None):
@@ -2255,7 +2544,13 @@ def switch_node(reason="", manual_index=None):
         log("预检：%d 个节点里 %d 个服务器连不上，已跳过" % (len(cand), len(cand) - len(quick)),
             "自动")
     test_order = quick or cand
-    orig_node, orig_idx = c.get("node"), int(c.get("pool_idx") or 0)
+    orig_node = dict(c.get("node") or {})
+    orig_idx = int(c.get("pool_idx") or 0)
+    orig_sub_url, orig_link = c.get("sub_url"), c.get("link")
+    orig_pool = list(c.get("pool") or [])
+    orig_pool_url, orig_last_fetch = c.get("pool_url"), c.get("last_fetch")
+    # 仅当切换前内核正在运行，失败回滚时才重新拉起旧节点。
+    was_running = core_running()
     for i in test_order:
         node = pool[i]
         if manual_index is None and _current_key() == (node.get("host"), int(node.get("port") or 0)):
@@ -2275,11 +2570,28 @@ def switch_node(reason="", manual_index=None):
     # 一个都连不上：先翻历史里的其它订阅试试，还不行就退回原配置
     if manual_index is None and _fallback_subscriptions():
         return True
-    c["node"] = orig_node or {}
+    c["node"] = orig_node
     c["pool_idx"] = orig_idx
+    c["sub_url"] = orig_sub_url
+    c["link"] = orig_link
+    c["pool"] = orig_pool
+    c["pool_url"] = orig_pool_url
+    c["last_fetch"] = orig_last_fetch
     save_rules_quiet()
+    if was_running and orig_node.get("host"):
+        if start_core(orig_node):
+            restored, restore_msg = test_core()
+            if restored:
+                log("候选节点均失败，已恢复原节点并重新验证通过", "警告")
+            else:
+                stop_core()
+                log("候选节点均失败；原节点重启后仍不可用：%s" % restore_msg, "错误")
+        else:
+            log("候选节点均失败；原节点重启失败：%s" % CORE_ERR, "错误")
+    else:
+        stop_core()
     notify_ui()
-    log("节点池里没有一个能连上，备用订阅也没成功。建议换订阅或检查网络（已退回原节点设置）", "错误")
+    log("节点池里没有一个能连上，备用订阅也没成功。已恢复原节点配置", "错误")
     return False
 
 
@@ -2429,7 +2741,16 @@ def build_xray_config(node, http_port, socks_port):
                                        "method": node.get("method") or "aes-256-gcm",
                                        "password": node.get("pass", "")}]}
     elif proto in ("socks", "http"):
-        ob["settings"] = {"servers": [{"address": host, "port": port}]}
+        server = {"address": host, "port": port}
+        # 分享链接把用户名和密码存为 user:pass；无认证节点不生成 users 字段。
+        credential = str(node.get("pass") or "")
+        if credential:
+            user, sep, password = credential.partition(":")
+            if not sep:
+                user, password = credential, ""
+            if user:
+                server["users"] = [{"user": user, "pass": password}]
+        ob["settings"] = {"servers": [server]}
     else:
         raise ValueError("不支持的内核协议：" + proto)
 
@@ -2538,27 +2859,23 @@ def core_running():
 
 
 def _core_matches(node):
-    """内核正在跑，且当前 config.json 就是给这个节点生成的 → 不必重启。
-    看护线程、换节点、订阅刷新可能先后都喊 start_core，没有这道闸门
-    就会把同一个节点反复杀起重起，连接一直被打断。"""
+    """比较完整的节点出口配置，避免同 host/port 但凭据或传输参数不同被误判为同一节点。"""
     if not core_running():
         return False
-    host = str((node or {}).get("host") or "")
-    port = int((node or {}).get("port") or 0)
-    if not host or not port:
-        return False
     try:
-        c = json.loads((CORE_DIR / "config.json").read_text(encoding="utf-8"))
-        ob = (c.get("outbounds") or [{}])[0]
-        st = ob.get("settings") or {}
-        for key in ("vnext", "servers"):
-            srv = (st.get(key) or [{}])
-            if srv and str(srv[0].get("address") or "") == host \
-               and int(srv[0].get("port") or 0) == port:
-                return True
+        current = json.loads((CORE_DIR / "config.json").read_text(encoding="utf-8"))
+        inbounds = current.get("inbounds") or []
+        ports = {x.get("tag"): int(x.get("port") or 0) for x in inbounds}
+        http_port = ports.get("http-in")
+        socks_port = ports.get("socks-in")
+        if not http_port or not socks_port:
+            return False
+        expected = build_xray_config(node or {}, http_port, socks_port)
+        current_out = (current.get("outbounds") or [{}])[0]
+        expected_out = (expected.get("outbounds") or [{}])[0]
+        return current_out == expected_out
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _read_tail(path, n=6):
@@ -2679,8 +2996,7 @@ def start_core(node=None, save=True):
         cfg_path = CORE_DIR / "config.json"
         try:
             data = build_xray_config(node, http_port, socks_port)
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _write_json_atomic(cfg_path, data)
         except Exception as e:
             CORE_ERR = "节点配置生成失败：%s" % e
             log(CORE_ERR, "错误")
@@ -3032,11 +3348,108 @@ def test_nodes_real_latency(nodes, timeout=5.0, workers=4, on_result=None):
     return results
 
 
+RULES_SAVE_LOCK = threading.RLock()
+
+
+def _write_json_atomic(path, data):
+    """原子写入 JSON 文件，避免程序中断留下半截配置。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with RULES_SAVE_LOCK:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".",
+                                        suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, str(path))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
+def _load_proxy_snapshot():
+    """读取上次接管前的代理快照；损坏或未知格式不作为恢复依据。"""
+    try:
+        with open(PROXY_BACKUP_PATH, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        values = payload.get("values") if isinstance(payload, dict) and payload.get("version") == 1 else None
+        if not isinstance(values, dict):
+            return None
+        if any(k not in ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
+               for k in values):
+            return None
+        if any(v is not None and not isinstance(v, (str, int)) for v in values.values()):
+            return None
+        result = {k: values.get(k) for k in
+                  ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")}
+        managed = payload.get("managed") if isinstance(payload, dict) else None
+        if isinstance(managed, dict) and all(
+                isinstance(managed.get(k), (str, int))
+                for k in ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")):
+            result["__managed__"] = dict(managed)
+        return result
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log("原系统代理快照读取失败：%s" % e, "警告")
+        return None
+
+
+def _save_proxy_snapshot(values, url, static_proxy, bypass):
+    """原子保存原值及本次接管标记；失败时阻止系统代理接管。"""
+    payload = {
+        "version": 1,
+        "values": {k: values.get(k) for k in
+                   ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")},
+        "managed": {"AutoConfigURL": url, "ProxyEnable": 1,
+                    "ProxyServer": static_proxy, "ProxyOverride": bypass},
+    }
+    _write_json_atomic(PROXY_BACKUP_PATH, payload)
+
+
+def _clear_proxy_snapshot():
+    try:
+        PROXY_BACKUP_PATH.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        log("原系统代理快照清理失败：%s" % e, "警告")
+        return False
+
+
+def _proxy_restore_plan(snapshot, current, port=8899,
+                        pac_url="http://127.0.0.1:8765/proxy.pac", bypass=""):
+    """只返回当前值仍与 SmartRoute 接管值一致的注册表项，保护用户后续修改。"""
+    expected = snapshot.get("__managed__") or {
+        "AutoConfigURL": pac_url,
+        "ProxyEnable": 1,
+        "ProxyServer": "127.0.0.1:%d" % int(port),
+        "ProxyOverride": bypass,
+    }
+    owned = (current.get("AutoConfigURL") == expected["AutoConfigURL"]
+             or current.get("ProxyServer") == expected["ProxyServer"])
+    if not owned:
+        return {}
+    return {name: snapshot.get(name) for name, value in expected.items()
+            if current.get(name) == value}
+
+
+def _write_rules_atomic():
+    """在进程内串行化规则保存，并通过同目录原子替换避免半截 JSON。"""
+    _write_json_atomic(RULES_PATH, RULES)
+
+
 def save_rules_quiet():
     """保存规则（静默，失败只写日志）"""
     try:
-        with open(RULES_PATH, "w", encoding="utf-8") as f:
-            json.dump(RULES, f, ensure_ascii=False, indent=2)
+        _write_rules_atomic()
     except Exception as e:
         log("规则保存失败：%s" % e, "警告")
 
@@ -3058,10 +3471,10 @@ AUTOSTART_NAME = "SmartRoute"
 
 
 def _autostart_cmd():
-    """写进注册表后 Windows 登录时执行的命令行"""
+    """写进注册表后 Windows 登录时以托盘模式启动，不打扰桌面。"""
     if getattr(sys, "frozen", False):
-        return '"%s"' % sys.executable
-    return '"%s" "%s"' % (sys.executable, str(Path(__file__).resolve()))
+        return '"%s" --tray' % sys.executable
+    return '"%s" "%s" --tray' % (sys.executable, str(Path(__file__).resolve()))
 
 
 def autostart_enabled():
@@ -3125,8 +3538,12 @@ def factory_reset():
         src = BUNDLED / "rules.json"
         if src.exists() and src.resolve() != RULES_PATH.resolve():
             shutil.copy2(str(src), str(RULES_PATH))
-        elif not RULES_PATH.exists():
-            save_rules_quiet()
+        else:
+            # 源码运行时 BUNDLED 与 BASE 相同，不能把当前已修改的 rules.json
+            # 当作出厂模板；使用内置最小默认配置真正恢复初始状态。
+            defaults = {"default": "auto", "process_rules": {}, "domain_rules": [],
+                        "upstream": {"mode": "auto"}}
+            _write_json_atomic(RULES_PATH, defaults)
     except Exception as e:
         log("恢复出厂失败（写配置）：%s" % e, "错误")
         return False, "恢复失败：%s" % e
@@ -3201,21 +3618,36 @@ def _ver_tuple(v):
     return tuple(out)
 
 
+def _require_https_url(url, label="更新地址"):
+    parsed = urlparse(str(url or "").strip())
+    if (parsed.scheme.lower() != "https" or not parsed.hostname
+            or parsed.username or parsed.password):
+        raise ValueError("%s必须是无账号密码的 HTTPS URL" % label)
+    return parsed
+
+
 def parse_manifest(text):
-    """解析更新清单。格式：
-    {"version": "2.3", "url": "直接下载地址", "page": "发布页（可选）",
-     "sha256": "（可选，下载后核对）", "notes": "更新说明（可选）"}"""
+    """解析并校验更新清单；下载地址必须 HTTPS，SHA256 若提供必须为完整 64 位。"""
     try:
         d = json.loads(text)
     except Exception as e:
         raise ValueError(L("更新清单不是合法 JSON：%s") % e)
     if not isinstance(d, dict) or not str(d.get("version") or "").strip():
         raise ValueError(L("更新清单格式不对：缺少 version 字段"))
+    url = str(d.get("url") or "").strip()
+    page = str(d.get("page") or url).strip()
+    sha256 = str(d.get("sha256") or "").strip().lower()
+    if url:
+        _require_https_url(url, "更新包下载地址")
+    if page:
+        _require_https_url(page, "更新发布页")
+    if sha256 and (len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256)):
+        raise ValueError("更新清单 SHA256 必须是 64 位十六进制字符串")
     return {
         "version": str(d.get("version")).strip(),
-        "url": str(d.get("url") or "").strip(),
-        "page": str(d.get("page") or d.get("url") or "").strip(),
-        "sha256": str(d.get("sha256") or "").strip().lower(),
+        "url": url,
+        "page": page,
+        "sha256": sha256,
         "notes": str(d.get("notes") or "").strip(),
     }
 
@@ -3226,6 +3658,10 @@ def check_update(manifest_url=None, fetcher=None):
            else str(update_cfg().get("manifest") or "")).strip()
     if not url:
         return False, None, L("还没配置更新清单地址（填一个 JSON 清单的网址，例如 GitHub 上的 raw 链接）")
+    try:
+        _require_https_url(url, "更新清单地址")
+    except Exception as e:
+        return False, None, str(e)
     try:
         text = fetcher(url) if fetcher else fetch_subscription(url, timeout=12)
     except Exception as e:
@@ -3269,6 +3705,7 @@ def _dl_probe(url, route, timeout=8):
         req = urllib.request.Request(url, headers={
             "User-Agent": "SmartRoute/%s" % APP_VERSION, "Range": "bytes=0-0"})
         with _dl_opener(route).open(req, timeout=timeout) as r:
+            _require_https_url(r.geturl(), "更新包重定向地址")
             r.read(64)
             cr = r.headers.get("Content-Range") or ""
             status = int(getattr(r, "status", 200))
@@ -3295,6 +3732,7 @@ def _dl_range(url, route, start, end, timeout=30):
         "User-Agent": "SmartRoute/%s" % APP_VERSION,
         "Range": "bytes=%d-%d" % (start, end)})
     with _dl_opener(route).open(req, timeout=timeout) as r:
+        _require_https_url(r.geturl(), "更新包重定向地址")
         return r.read()
 
 
@@ -3317,6 +3755,7 @@ def smart_download(url, dest_path, progress=None, parts=4):
       - 先写 .part，完整后才改名；失败不破坏已有文件
     progress(done, total, route, nparts) 在后台线程里回调。
     返回 {ok, path, bytes, seconds, speed, route, parts, err}"""
+    _require_https_url(url, "更新包下载地址")
     dest = Path(dest_path)
     tmp = dest.with_name(dest.name + ".part")
     t0 = time.time()
@@ -3346,6 +3785,7 @@ def smart_download(url, dest_path, progress=None, parts=4):
             if nparts == 1:
                 req = urllib.request.Request(url, headers={"User-Agent": "SmartRoute/%s" % APP_VERSION})
                 with _dl_opener(route).open(req, timeout=25) as r, open(tmp, "wb") as f:
+                    _require_https_url(r.geturl(), "更新包重定向地址")
                     while True:
                         chunk = r.read(65536)
                         if not chunk:
@@ -3489,6 +3929,11 @@ def _upstream_auth(up):
     except Exception:
         pass
     u = up_cfg()
+    if u.get("mode") == "profile":
+        for profile in upstream_profiles():
+            if (profile["host"], profile["port"], profile["proto"]) == (
+                    str(up[0]), int(up[1]), str(up[2]).lower()):
+                return profile["auth_user"], profile["auth_pass"]
     return str(u.get("auth_user") or ""), str(u.get("auth_pass") or "")
 
 
@@ -3505,59 +3950,125 @@ def _http_auth_line(user, pw):
     return "Proxy-Authorization: Basic %s" % token
 
 
-def _connect_upstream(up, host, port):
-    user, pw = _upstream_auth(up)
-    s = socket.create_connection((up[0], int(up[1])), timeout=4)
-    s.settimeout(4)
-    if up[2] == "socks":
-        if user:
-            s.sendall(b"\x05\x02\x00\x02")       # 无认证 或 账号密码
+def _connect_upstream_socket(up, timeout=4):
+    """连接上游代理端点；安全 DNS 模式要求使用 IP，避免启动隧道前泄漏系统 DNS。"""
+    host = str(up[0] or "").strip()
+    dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+    if isinstance(dcfg, dict) and dcfg.get("safe"):
+        if host.lower() == "localhost":
+            host = "127.0.0.1"
         else:
-            s.sendall(b"\x05\x01\x00")
-        head = s.recv(2)
-        if len(head) < 2 or head[0] != 5:
-            raise RuntimeError("上游 SOCKS 握手失败")
-        if head[1] == 2:
-            if not user:
-                raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
-            s.sendall(_socks_auth_packet(user, pw))
-            ar = s.recv(2)
-            if len(ar) < 2 or ar[1] != 0:
-                raise RuntimeError("上游 SOCKS 账号或密码不对")
-        elif head[1] != 0:
-            raise RuntimeError("上游 SOCKS 不接受当前的认证方式")
-        hb = _idna_bytes(host)
-        req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack(">H", port)
-        s.sendall(req)
-        resp = s.recv(10)
-        if len(resp) < 2 or resp[1] != 0:
-            raise RuntimeError("上游 SOCKS 连接失败")
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                raise RuntimeError("安全 DNS 模式要求上游代理地址填写 IP，已阻断系统 DNS 查询")
+    return socket.create_connection((host, int(up[1])), timeout=timeout)
+
+
+def _connect_upstream(up, host, port, auth_override=None):
+    """通过 SOCKS5 或 HTTP CONNECT 建立上游隧道；握手失败时始终关闭 socket。"""
+    user, pw = auth_override if auth_override is not None else _upstream_auth(up)
+    s = _connect_upstream_socket(up, timeout=4)
+    try:
+        s.settimeout(4)
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise RuntimeError("目标端口无效")
+        if up[2] == "socks":
+            methods = b"\x00\x02" if user else b"\x00"
+            s.sendall(b"\x05" + bytes([len(methods)]) + methods)
+            head = _recv_exact(s, 2)
+            if not head or head[0] != 5:
+                raise RuntimeError("上游 SOCKS 握手失败")
+            if head[1] == 2:
+                if not user:
+                    raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
+                s.sendall(_socks_auth_packet(user, pw))
+                ar = _recv_exact(s, 2)
+                if not ar or ar[0] != 1 or ar[1] != 0:
+                    raise RuntimeError("上游 SOCKS 账号或密码不对")
+            elif head[1] != 0:
+                raise RuntimeError("上游 SOCKS 不接受当前的认证方式")
+
+            target = str(host or "").strip().strip("[]")
+            try:
+                addr = ipaddress.ip_address(target)
+                atyp = 1 if addr.version == 4 else 4
+                address = addr.packed
+            except ValueError:
+                address = _idna_bytes(target)
+                if not address or len(address) > 255:
+                    raise RuntimeError("目标域名无效或过长")
+                atyp = 3
+                address = bytes([len(address)]) + address
+            s.sendall(b"\x05\x01\x00" + bytes([atyp]) + address + struct.pack(">H", port))
+            resp = _recv_exact(s, 4)
+            if not resp or resp[0] != 5 or resp[2] != 0:
+                raise RuntimeError("上游 SOCKS 响应无效")
+            if resp[1] != 0:
+                raise RuntimeError("上游 SOCKS 连接失败（状态 %d）" % resp[1])
+            if resp[3] == 1:
+                bound_len = 4
+            elif resp[3] == 4:
+                bound_len = 16
+            elif resp[3] == 3:
+                ln = _recv_exact(s, 1)
+                if not ln or ln[0] == 0:
+                    raise RuntimeError("上游 SOCKS 响应不完整")
+                bound_len = ln[0]
+            else:
+                raise RuntimeError("上游 SOCKS 返回未知地址类型")
+            if _recv_exact(s, bound_len + 2) is None:
+                raise RuntimeError("上游 SOCKS 响应不完整")
+            return s
+
+        target = "[%s]:%d" % (host, port) if ":" in str(host) else "%s:%d" % (host, port)
+        req = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n" % (target, target)
+        if user:
+            req += _http_auth_line(user, pw) + "\r\n"
+        req += "\r\n"
+        s.sendall(req.encode("ascii", "ignore"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf and len(buf) < 8192:
+            chunk = s.recv(1)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\r\n\r\n" not in buf:
+            raise RuntimeError("上游代理响应头不完整或超过 8192 字节")
+        first = bytes(buf).split(b"\r\n", 1)[0]
+        try:
+            parts = first.decode("iso-8859-1").split(None, 2)
+            status = int(parts[1]) if len(parts) >= 2 else 0
+        except Exception:
+            status = 0
+        if status in (401, 407):
+            raise RuntimeError("上游代理账号或密码不对" if user
+                               else "上游代理需要账号密码（去「上游代理」页填）")
+        if status != 200:
+            raise RuntimeError("上游代理拒绝连接（HTTP %d）" % status)
         return s
-    target = "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
-    req = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n" % (target, target)
-    if user:
-        req += _http_auth_line(user, pw) + "\r\n"
-    req += "\r\n"
-    s.sendall(req.encode("ascii", "ignore"))
-    buf = b""
-    while b"\r\n\r\n" not in buf and len(buf) < 8192:
-        chunk = s.recv(2048)
-        if not chunk:
-            break
-        buf += chunk
-    if not buf.startswith(b"HTTP/"):
-        raise RuntimeError("上游代理无响应")
-    first = buf.split(b"\r\n", 1)[0]
-    if b" 407 " in first or b" 401 " in first:
+    except Exception:
         try:
             s.close()
         except Exception:
             pass
-        raise RuntimeError("上游代理账号或密码不对" if user
-                           else "上游代理需要账号密码（去「上游代理」页填）")
-    if b" 200 " not in first:
-        raise RuntimeError("上游代理拒绝连接")
-    return s
+        raise
+
+
+def _connect_direct(host, port, timeout=6):
+    """建立直连。dns.safe 开启时，域名必须先经 DoH 解析，失败即阻断。"""
+    target = str(host or "").strip().strip("[]")
+    try:
+        ipaddress.ip_address(target)
+    except ValueError:
+        dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+        if isinstance(dcfg, dict) and dcfg.get("safe"):
+            ip = RULES_ENGINE.resolve(target)
+            if not ip:
+                raise RuntimeError("安全 DNS 解析失败，已阻断直连")
+            target = ip
+    return socket.create_connection((target, int(port)), timeout=timeout)
 
 
 def _pump(a, b):
@@ -3707,7 +4218,7 @@ class Socks5Handler(socketserver.BaseRequestHandler):
                     self._reply(5)
                     return
             if tunnel is None:
-                tunnel = socket.create_connection((host, port), timeout=8)
+                tunnel = _connect_direct(host, port, timeout=8)
             self._reply(0)  # 成功
             cli.settimeout(None)
             _pump(cli, tunnel)
@@ -3741,9 +4252,90 @@ def start_socks5():
     return 0
 
 
+MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024
+MAX_HTTP_CHUNK_COUNT = 100000
+MAX_HTTP_TRAILER_BYTES = 64 * 1024
+
+
+def _header_values(headers, name):
+    try:
+        return list(headers.get_all(name, []))
+    except Exception:
+        value = headers.get(name)
+        return [] if value is None else [value]
+
+
+def _read_exact_stream(stream, length):
+    """从 HTTP 请求流读取指定字节数；提前 EOF 视为请求体截断。"""
+    chunks = []
+    remaining = int(length)
+    while remaining:
+        part = stream.read(min(65536, remaining))
+        if not part:
+            raise ValueError("HTTP 请求体提前结束")
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
+def _read_http_request_body(stream, headers):
+    """严格校验 HTTP 请求体 framing，拒绝请求走私歧义并保留合法 framing。"""
+    transfer_values = _header_values(headers, "Transfer-Encoding")
+    length_values = _header_values(headers, "Content-Length")
+    if transfer_values and length_values:
+        raise ValueError("Transfer-Encoding 与 Content-Length 不得同时出现")
+    if len(transfer_values) > 1 or len(length_values) > 1:
+        raise ValueError("重复的 HTTP 消息长度头不被接受")
+    transfer = str(transfer_values[0] if transfer_values else "").strip().lower()
+    if transfer:
+        codings = [x.strip() for x in transfer.split(",") if x.strip()]
+        if codings != ["chunked"]:
+            raise ValueError("不支持的 Transfer-Encoding")
+        chunks, total, count, trailer_total = [], 0, 0, 0
+        while True:
+            line = stream.readline(8193)
+            if not line or len(line) > 8192 or not line.endswith(b"\r\n"):
+                raise ValueError("无效的 chunk size 行")
+            chunks.append(line)
+            size_text = line[:-2].split(b";", 1)[0].strip()
+            if not size_text or any(c not in b"0123456789abcdefABCDEF" for c in size_text):
+                raise ValueError("无效的 chunk size")
+            size = int(size_text, 16)
+            count += 1
+            if count > MAX_HTTP_CHUNK_COUNT or total + size > MAX_HTTP_BODY_BYTES:
+                raise ValueError("HTTP 请求体超过大小或分块数量限制")
+            if size:
+                data = _read_exact_stream(stream, size + 2)
+                if not data.endswith(b"\r\n"):
+                    raise ValueError("chunk 数据缺少 CRLF")
+                total += size
+                chunks.append(data)
+                continue
+            while True:
+                trailer = stream.readline(8193)
+                trailer_total += len(trailer or b"")
+                if (not trailer or len(trailer) > 8192 or
+                        trailer_total > MAX_HTTP_TRAILER_BYTES or
+                        not trailer.endswith(b"\r\n")):
+                    raise ValueError("无效的 chunk trailer")
+                chunks.append(trailer)
+                if trailer == b"\r\n":
+                    return b"".join(chunks)
+    length_text = str(length_values[0] if length_values else "0").strip()
+    if not length_text or not length_text.isascii() or not length_text.isdigit():
+        raise ValueError("无效的 Content-Length")
+    length = int(length_text)
+    if length > MAX_HTTP_BODY_BYTES:
+        raise ValueError("HTTP 请求体超过 64 MiB 限制")
+    return _read_exact_stream(stream, length) if length else b""
+
+
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SmartRoute/2.0"
+    # CONNECT 切换为原始 TCP 隧道后不能丢掉 rfile 预读的 TLS 首包。
+    # 禁用缓冲读取，避免请求头与 ClientHello 同包到达时被 makefile 预取。
+    rbufsize = 0
 
     def log_message(self, *args):
         pass
@@ -3758,11 +4350,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _deny(self, code, why):
         """拦下来直接告诉客户端，不偷偷直连"""
         try:
-            body = ("多功能订阅连接失败：%s\n\n可能原因：节点已失效、参数不对、或服务器暂时不可达。\n"
-                    "需要临时放行可到「多功能订阅」页勾选「连不上时允许直连」。" % why).encode("utf-8")
+            body = ("SmartRoute 请求被拒绝：%s\n" % why).encode("utf-8")
+            reason = {400: "Bad Request", 417: "Expectation Failed",
+                      502: "Bad Gateway", 503: "Service Unavailable"}.get(code, "Proxy Error")
             head = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
                     "Content-Length: %d\r\nConnection: close\r\n\r\n"
-                    % (code, "Bad Gateway" if code == 502 else "Service Unavailable", len(body)))
+                    % (code, reason, len(body)))
             self.connection.sendall(head.encode("latin-1", "ignore") + body)
         except Exception:
             pass
@@ -3797,7 +4390,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         return
                     log("暂无可用上游，自动改用直连", "自动")
             if tunnel is None:
-                tunnel = socket.create_connection((host, port), timeout=6)
+                tunnel = _connect_direct(host, port, timeout=6)
             self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             _pump(self.connection, tunnel)
         except Exception as e:
@@ -3814,12 +4407,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _plain_http(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
+        expect_values = _header_values(self.headers, "Expect")
+        if expect_values:
+            expectations = [x.strip().lower() for v in expect_values for x in str(v).split(",") if x.strip()]
+            if expectations != ["100-continue"]:
+                self._deny(417, "不支持的 Expect 请求头")
+                self.close_connection = True
+                return
+            try:
+                self.connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            except Exception:
+                self.close_connection = True
+                return
+        try:
+            body = _read_http_request_body(self.rfile, self.headers)
+        except Exception as e:
+            self._deny(400, str(e))
+            self.close_connection = True
+            return
+        is_chunked = str(self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
         raw_url = self.path
         parsed = urlparse(raw_url)
-        host = parsed.hostname or self.headers.get("Host", "").split(":")[0]
-        port = parsed.port or 80
+        if parsed.hostname:
+            host, port = parsed.hostname, parsed.port or 80
+        else:
+            host, port = _parse_host_port(self.headers.get("Host", ""), 80)
+        try:
+            host_ip = ipaddress.ip_address(host)
+            authority_host = "[%s]" % host if host_ip.version == 6 else host
+        except ValueError:
+            authority_host = host
+        authority = authority_host + ((":%d" % port) if port != 80 else "")
         proc = self._client_proc()
         action, reason = RULES_ENGINE.decide(proc, host)
         STATS["total"] += 1
@@ -3838,21 +4456,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
         target = None
         TRAFFIC["conn"] += 1
         try:
-            if use_up:
-                target = socket.create_connection((up[0], int(up[1])), timeout=4)
-                req_target = raw_url
-            else:
-                target = socket.create_connection((host, port), timeout=6)
+            if use_up and str(up[2]).lower() == "socks":
+                # SOCKS5 提供的是到目标站点的隧道，HTTP 请求必须使用 origin-form。
+                target = _connect_upstream(up, host, port)
                 req_target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+                proxy_auth = None
+            elif use_up:
+                # 普通 HTTP 代理使用 absolute-form；不能对其发送 CONNECT 隧道。
+                target = _connect_upstream_socket(up, timeout=4)
+                req_target = (raw_url if parsed.scheme and parsed.netloc else
+                              "http://%s%s" % (authority, (parsed.path or "/")
+                                               + (("?" + parsed.query) if parsed.query else "")))
+                user, pw = _upstream_auth(up)
+                proxy_auth = _http_auth_line(user, pw) if user else None
+            else:
+                target = _connect_direct(host, port, timeout=6)
+                req_target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+                proxy_auth = None
             lines = [
                 "%s %s HTTP/1.1" % (self.command, req_target),
-                "Host: %s:%d" % (host, port),
+                "Host: %s" % authority,
             ]
-            skip = {"host", "proxy-connection", "connection", "keep-alive", "content-length"}
+            # 客户端发来的 Proxy-Authorization 属于本地代理认证域，绝不能泄漏给上游/源站。
+            connection_tokens = set()
+            for value in _header_values(self.headers, "Connection"):
+                connection_tokens.update(x.strip().lower() for x in str(value).split(",") if x.strip())
+            skip = {"host", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+                    "connection", "keep-alive", "content-length", "te", "trailer", "upgrade"}
+            skip.update(connection_tokens)
             for k, v in self.headers.items():
                 if k.lower() not in skip:
                     lines.append("%s: %s" % (k, v))
-            if body:
+            if proxy_auth:
+                lines.append(proxy_auth)
+            if body and not is_chunked:
                 lines.append("Content-Length: %d" % len(body))
             lines.append("Connection: close")
             payload = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1", "ignore") + body
@@ -4494,6 +5131,7 @@ def build_gui(config):
     def do_scan_up():
         scan_upstream()
         root.after(0, refresh_up)
+        root.after(0, refresh_profile_combo)
 
     btns = ttk.Frame(ov, padding=(0, 14, 0, 0))
     btns.pack(fill="x")
@@ -4871,6 +5509,13 @@ def build_gui(config):
         if nu == str(u.get("auth_user") or "") and npw == str(u.get("auth_pass") or ""):
             return
         u["auth_user"], u["auth_pass"] = nu, npw
+        if u.get("mode") == "profile" and u.get("selected_profile"):
+            for profile in upstream_profiles():
+                if profile["id"] == u["selected_profile"]:
+                    save_upstream_profile(profile["host"], profile["port"], profile["proto"],
+                                          profile["name"], nu, npw)
+                    break
+            refresh_profile_combo()
         save_rules_quiet()
         log("上游代理账号已保存" if nu else "上游代理账号已清空（不使用认证）", "自动")
 
@@ -4886,6 +5531,124 @@ def build_gui(config):
     for _w in (_eu, _ep):
         _w.bind("<FocusOut>", save_up_auth)
         _w.bind("<Return>", save_up_auth)
+
+    # 多个局域网上游代理：扫描结果和手动添加的端点都保存在列表中。
+    profile_row = ttk.Frame(up_tab)
+    profile_row.pack(anchor="w", fill="x", pady=(10, 0))
+    ttk.Label(profile_row, text="已保存的上游：").pack(side="left")
+    profile_var = tk.StringVar(value="")
+    profile_combo = ttk.Combobox(profile_row, textvariable=profile_var,
+                                 state="readonly", width=38)
+    profile_combo.pack(side="left", padx=(4, 8))
+
+    def refresh_profile_combo():
+        profiles = upstream_profiles()
+        profile_combo["values"] = [p["name"] for p in profiles]
+        selected = up_cfg().get("selected_profile")
+        current = next((i for i, p in enumerate(profiles) if p["id"] == selected), -1)
+        if current >= 0:
+            profile_combo.current(current)
+        elif profiles:
+            profile_combo.set("请选择上游代理")
+        else:
+            profile_combo.set("暂无已保存代理")
+
+    def on_profile_selected(_event=None):
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            return
+        candidate = profiles[idx]
+        if core_cfg().get("enabled"):
+            messagebox.showwarning("暂不能切换", "多功能订阅当前独占上游。请先停用多功能订阅，再切换局域网上游。")
+            refresh_profile_combo()
+            return
+
+        def verify_then_switch():
+            ok, elapsed, detail = test_upstream_profile(candidate)
+            def finish():
+                if not ok:
+                    log("上游切换验证失败：%s（%s）" % (candidate["name"], detail), "警告")
+                    messagebox.showwarning("切换未执行", "%s 验证失败：%s\n当前上游保持不变。" % (candidate["name"], detail))
+                    refresh_profile_combo()
+                    return
+                p = select_upstream_profile(candidate["id"])
+                up_cfg()["enabled"] = True
+                up_en_var.set(True)
+                host_var.set(p["host"])
+                port_var.set(str(p["port"]))
+                auth_user_var.set(p["auth_user"])
+                auth_pass_var.set(p["auth_pass"])
+                save_rules()
+                refresh_profile_combo()
+                refresh_up()
+                log("已切换上游：%s，隧道延迟 %d ms" % (p["name"], elapsed), "自动")
+                messagebox.showinfo("切换成功", "%s 已通过真实隧道验证，延迟 %d ms。" % (p["name"], elapsed))
+            root.after(0, finish)
+        threading.Thread(target=verify_then_switch, daemon=True).start()
+
+    def check_all_profiles():
+        profiles = upstream_profiles()
+        if not profiles:
+            messagebox.showinfo("上游检测", "当前没有已保存的上游代理。")
+            return
+        health_var.set("正在检测 %d 个上游…" % len(profiles))
+        def work():
+            results = []
+            for p in profiles:
+                ok, elapsed, detail = test_upstream_profile(p)
+                update_upstream_profile_health(p["id"], ok, elapsed, detail)
+                results.append((p["name"], ok, elapsed, detail))
+            ordered = upstream_health_summary()
+            def finish():
+                health_var.set("；".join(
+                    "%s %s" % (p["name"],
+                        ("可用 %d ms" % p["latency_ms"]) if p.get("health") == "ok"
+                        else ("失败 %d 次" % p.get("failures", 0) if p.get("health") == "bad" else "未检测"))
+                    for p in ordered[:6]))
+                ok_count = sum(1 for _, ok, _, _ in results if ok)
+                log("上游批量检测完成：%d/%d 可用；当前选择保持不变。" % (ok_count, len(results)),
+                    "自动" if ok_count else "警告")
+                messagebox.showinfo("上游检测完成", "%d/%d 个上游可建立真实隧道。当前上游未自动切换。" % (ok_count, len(results)))
+            root.after(0, finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def test_selected_profile():
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            messagebox.showinfo("提示", "请先选择一个上游代理")
+            return
+        p = profiles[idx]
+        def work():
+            ok, elapsed, detail = test_upstream_profile(p)
+            msg = "%s：%s（%d ms）%s" % (p["name"], "隧道可用" if ok else "测试失败", elapsed, "" if ok else "；" + detail)
+            log("上游测试 " + msg, "自动" if ok else "警告")
+            root.after(0, lambda: messagebox.showinfo("上游测试", msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def delete_selected_profile():
+        idx = profile_combo.current()
+        profiles = upstream_profiles()
+        if not 0 <= idx < len(profiles):
+            return
+        p = profiles[idx]
+        remove_upstream_profile(p["id"])
+        save_rules()
+        refresh_profile_combo()
+        refresh_up()
+        log("已从上游列表删除：%s" % p["name"], "自动")
+
+    health_var = tk.StringVar(value="健康状态：尚未检测")
+    health_row = ttk.Frame(up_tab)
+    health_row.pack(anchor="w", fill="x", pady=(6, 0))
+    ttk.Label(health_row, textvariable=health_var, foreground=MUTED,
+              wraplength=680, justify="left").pack(side="left", fill="x", expand=True)
+    profile_combo.bind("<<ComboboxSelected>>", on_profile_selected)
+    btn(profile_row, "检测全部", command=check_all_profiles).pack(side="left", padx=(0, 6))
+    btn(profile_row, "测试", command=test_selected_profile).pack(side="left", padx=(0, 6))
+    btn(profile_row, "删除", kind="danger", command=delete_selected_profile).pack(side="left")
+    refresh_profile_combo()
 
     # ---------- 日志 ----------
     log_tab = ttk.Frame(content, padding=12)
@@ -5094,18 +5857,20 @@ def build_gui(config):
     def on_subscribe(url):
         """拉订阅 → 选一个节点 → 只填进表单，不启动内核"""
         set_msg("正在拉取订阅…")
-        log("正在拉取订阅：%s" % url.split("?")[0], "自动")
+        log("正在拉取订阅：%s" % _sub_name(url), "自动")
 
         def work():
             try:
                 text = fetch_subscription(url)
             except Exception as e:
-                root.after(0, lambda: _sub_fail("订阅拉取失败：%s" % e))
+                err_text = str(e).replace(url, _sub_name(url))
+                root.after(0, lambda err=err_text: _sub_fail("订阅拉取失败：%s" % err))
                 return
             try:
                 nodes = parse_subscription(text)
             except Exception as e:
-                root.after(0, lambda: _sub_fail("订阅内容解析失败：%s" % e))
+                err_text = str(e)
+                root.after(0, lambda err=err_text: _sub_fail("订阅内容解析失败：%s" % err))
                 return
             root.after(0, lambda: _sub_ready(url, nodes, text))
 
@@ -5207,7 +5972,7 @@ def build_gui(config):
         if i is None:
             return
         kind, url, _label = items[i]
-        log("从历史记录里选择了：%s" % url[:70], "自动")
+        log("从历史记录里选择了订阅：%s" % _sub_name(url), "自动")
         if kind == "sub":
             link_var.set(url)
             on_subscribe(url)
@@ -5281,8 +6046,7 @@ def build_gui(config):
         if RULES_PATH.exists():
             shutil.copy2(str(RULES_PATH), str(BACKUP_DIR / ("rules_%s.json" % time.strftime("%Y%m%d_%H%M%S"))))
             _prune_backups()
-        with open(RULES_PATH, "w", encoding="utf-8") as f:
-            json.dump(RULES, f, ensure_ascii=False, indent=2)
+        _write_rules_atomic()
         RULES_ENGINE.reload(RULES)
 
     def set_proc_rule(action):
@@ -5684,7 +6448,8 @@ def build_gui(config):
                 text = fetch_subscription(url)
                 nodes = parse_subscription(text)
             except Exception as e:
-                root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：%s" % e))
+                err_text = str(e).replace(url, _sub_name(url))
+                root.after(0, lambda err=err_text: _sub_pick_refresh_fail("更新订阅失败：%s" % err))
                 return
             if not nodes:
                 root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：订阅里没解析出节点"))
@@ -6022,7 +6787,16 @@ def build_gui(config):
                 digest = h.hexdigest()
             except Exception:
                 pass
-            want = str(m.get("sha256") or "").lower()
+            want = str(m.get("sha256") or "").strip().lower()
+            if want and (not digest or digest != want):
+                try:
+                    path.unlink()
+                except Exception:
+                    pass
+                result_lbl.configure(fg=RED)
+                result_var.set(L("SHA256 不一致，别用这个文件！"))
+                log("更新包 SHA256 校验失败，已删除下载文件：%s" % path, "警告")
+                return
             rtxt = (L("经代理") if res["route"] == "proxy" else L("直连")) + " · " + L("智能选路")
             if res.get("parts", 1) > 1:
                 rtxt += " · %d×" % res["parts"]
@@ -6049,12 +6823,28 @@ def build_gui(config):
         def do_download(m):
             if dl_state["busy"]:
                 return
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", str(m.get("sha256") or "")):
+                result_lbl.configure(fg=RED)
+                result_var.set(L("更新清单缺少有效 SHA256，已禁止下载不受校验的可执行文件。"))
+                clear_links()
+                return
+            try:
+                _require_https_url(m.get("url"), "更新包下载地址")
+            except Exception as e:
+                result_lbl.configure(fg=RED)
+                result_var.set(str(e))
+                clear_links()
+                return
             dl_state["busy"] = True
             clear_links()
             url = str(m.get("url") or "")
-            name = url.rsplit("/", 1)[-1].split("?")[0].strip()
-            if not name.lower().endswith(".exe"):
-                name = "SmartRoute-v%s.exe" % m["version"]
+            # 只允许使用 URL path 的安全文件名；拒绝反斜杠、目录段和控制字符。
+            raw_name = unquote(urlparse(url).path.rsplit("/", 1)[-1]).strip()
+            name = "".join(ch for ch in raw_name if ch.isalnum() or ch in "._-")
+            if not name.lower().endswith(".exe") or name in ("", ".", ".."):
+                safe_version = "".join(ch for ch in str(m.get("version") or "")
+                                       if ch.isalnum() or ch in "._-") or "update"
+                name = "SmartRoute-v%s.exe" % safe_version
             dest = BASE / "更新" / name
             pg = {"t": time.time(), "b": 0}
 
@@ -6282,17 +7072,44 @@ def build_gui(config):
             messagebox.showwarning("提示", "请填写正确的地址和端口")
             return
         u = up_cfg()
-        u.update({"mode": "manual", "host": h, "http_port": int(p), "enabled": True})
-        up_en_var.set(True)
-        save_rules()
-        refresh_up()
-        log("上游已手动固定为 %s:%s" % (h, p), "自动")
+        try:
+            port = int(p)
+            proto = str(u.get("proto") or "http").lower()
+            if not 1 <= port <= 65535:
+                raise ValueError("端口范围必须是 1-65535")
+        except Exception as e:
+            messagebox.showwarning("提示", str(e))
+            return
+        candidate = {"host": h, "port": port, "proto": proto,
+                     "auth_user": auth_user_var.get().strip(),
+                     "auth_pass": auth_pass_var.get(),
+                     "name": "%s:%d (%s)" % (h, port, proto.upper())}
         if core_cfg().get("enabled"):
-            log("注意：多功能订阅还开着，它优先。要用这个上游，先在「多功能订阅」页点「停用」", "警告")
+            messagebox.showwarning("暂不能切换", "多功能订阅当前独占上游。请先停用多功能订阅。")
+            return
+        def verify_then_save():
+            ok, elapsed, detail = test_upstream_profile(candidate)
+            def finish():
+                if not ok:
+                    log("手动上游验证失败：%s（%s）" % (candidate["name"], detail), "警告")
+                    messagebox.showwarning("未保存", "代理隧道验证失败：%s\n当前上游保持不变。" % detail)
+                    return
+                save_upstream_profile(h, port, proto, auth_user=candidate["auth_user"],
+                                      auth_pass=candidate["auth_pass"])
+                up_cfg()["enabled"] = True
+                up_en_var.set(True)
+                save_rules()
+                refresh_profile_combo()
+                refresh_up()
+                log("已验证并切换上游：%s，延迟 %d ms" % (candidate["name"], elapsed), "自动")
+                messagebox.showinfo("切换成功", "%s 已验证可用，延迟 %d ms。" % (candidate["name"], elapsed))
+            root.after(0, finish)
+        threading.Thread(target=verify_then_save, daemon=True).start()
 
     def auto_upstream():
         u = up_cfg()
-        u.update({"mode": "auto", "host": "auto", "http_port": 0})
+        u.update({"mode": "auto", "host": "auto", "http_port": 0,
+                  "selected_profile": ""})
         up_en_var.set(bool(u.get("enabled", True)))
         save_rules()
         STATE.pop("last_good", None)
@@ -6658,6 +7475,10 @@ TRAY = None
 def main():
     global RULES, RULES_ENGINE, PROXY_SERVER, PAC_SERVER, PROXY_PORT, OLD_PROXY, SOCKS_SERVER
 
+    if not acquire_instance_lock():
+        print("SmartRoute 已在运行，本次启动已取消。")
+        return False
+
     _ensure_data("rules.json")
     _ensure_data("china_ip_list.txt")
     _migrate_legacy_assets()
@@ -6692,6 +7513,10 @@ def main():
     except Exception:
         PROXY_PORT = 8899
 
+    # 若上次异常退出留下代理快照，先只恢复仍由本程序持有的注册表项。
+    if IS_WIN and _load_proxy_snapshot():
+        restore_system_proxy(_load_proxy_snapshot())
+
     lang_cfg()                 # 界面语言（zh 默认 / en）
     RULES_ENGINE = RuleEngine(RULES)
     log("智能路由启动，正在初始化全自动分流…", "自动")
@@ -6707,6 +7532,8 @@ def main():
         log("分流引擎启动失败：%s" % e, "警告")
 
     try:
+        if PROXY_SERVER is None:
+            raise RuntimeError("本地 HTTP 分流服务未成功监听，拒绝接管系统代理")
         PAC_SERVER = PACServer(("127.0.0.1", 8765), PACHandler)
         threading.Thread(target=PAC_SERVER.serve_forever, daemon=True).start()
         OLD_PROXY = set_system_proxy("http://127.0.0.1:8765/proxy.pac")
@@ -6746,6 +7573,8 @@ def main():
     start_proxy_guard()
 
     root = build_gui({})
+    if "--tray" in sys.argv[1:]:
+        root.withdraw()
     root.mainloop()
 
 
