@@ -6146,7 +6146,16 @@ def build_gui(config):
                 digest = h.hexdigest()
             except Exception:
                 pass
-            want = str(m.get("sha256") or "").lower()
+            want = str(m.get("sha256") or "").strip().lower()
+            if want and (not digest or digest != want):
+                try:
+                    path.unlink()
+                except Exception:
+                    pass
+                result_lbl.configure(fg=RED)
+                result_var.set(L("SHA256 不一致，别用这个文件！"))
+                log("更新包 SHA256 校验失败，已删除下载文件：%s" % path, "警告")
+                return
             rtxt = (L("经代理") if res["route"] == "proxy" else L("直连")) + " · " + L("智能选路")
             if res.get("parts", 1) > 1:
                 rtxt += " · %d×" % res["parts"]
@@ -6176,9 +6185,13 @@ def build_gui(config):
             dl_state["busy"] = True
             clear_links()
             url = str(m.get("url") or "")
-            name = url.rsplit("/", 1)[-1].split("?")[0].strip()
-            if not name.lower().endswith(".exe"):
-                name = "SmartRoute-v%s.exe" % m["version"]
+            # 只允许使用 URL path 的安全文件名；拒绝反斜杠、目录段和控制字符。
+            raw_name = unquote(urlparse(url).path.rsplit("/", 1)[-1]).strip()
+            name = "".join(ch for ch in raw_name if ch.isalnum() or ch in "._-")
+            if not name.lower().endswith(".exe") or name in ("", ".", ".."):
+                safe_version = "".join(ch for ch in str(m.get("version") or "")
+                                       if ch.isalnum() or ch in "._-") or "update"
+                name = "SmartRoute-v%s.exe" % safe_version
             dest = BASE / "更新" / name
             pg = {"t": time.time(), "b": 0}
 
@@ -6831,6 +6844,8 @@ def main():
         log("分流引擎启动失败：%s" % e, "警告")
 
     try:
+        if PROXY_SERVER is None:
+            raise RuntimeError("本地 HTTP 分流服务未成功监听，拒绝接管系统代理")
         PAC_SERVER = PACServer(("127.0.0.1", 8765), PACHandler)
         threading.Thread(target=PAC_SERVER.serve_forever, daemon=True).start()
         OLD_PROXY = set_system_proxy("http://127.0.0.1:8765/proxy.pac")
