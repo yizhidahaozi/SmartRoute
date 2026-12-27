@@ -2,11 +2,11 @@
 
 **核心：智能 / 自动 / 科技。** 一个 EXE、一个窗口，双击即用。
 
-![version](https://img.shields.io/badge/version-v2.3-blue)
+![version](https://img.shields.io/badge/version-v2.5-blue)
 ![python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![deps](https://img.shields.io/badge/dependencies-standard%20library%20only-success)
-![tests](https://img.shields.io/badge/tests-98%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-247%20passed-brightgreen)
 ![lang](https://img.shields.io/badge/UI-中文%20%2F%20English-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -86,9 +86,9 @@ https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json
 
 ```json
 {
-  "version": "2.3",
-  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.3/SmartRoute-v2.3-win64.exe",
-  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.3",
+  "version": "2.5",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.5/SmartRoute-v2.5-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.5",
   "sha256": "主程序 SHA256，下载后自动核对",
   "notes": "这一版改了什么"
 }
@@ -341,9 +341,18 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - 请通过官方发布渠道下载节点内核 `xray.exe`，本项目不附带该内核。
 - 本项目采用 **MIT License** 开源，详见仓库根目录的 [`LICENSE`](LICENSE) 文件：可以自由使用、修改、分发（包括商用），保留版权声明与许可声明即可，软件按“现状”提供、不附带任何担保。
 - 仓库里直接放的是源码和资源，没有提交打包好的 `SmartRoute.exe` 和源码压缩包：想自己打包可运行 `build.bat`（需要 Python 3.10+ 和 PyInstaller），想要现成可执行文件可看 Releases 或自己构建。
-- 自动打包：仓库带 GitHub Actions 工作流（`.github/workflows/build.yml`），推送 `v*` 标签时自动跑 `tests.py` → PyInstaller 打包 → 用 `package.py` 生成 `SmartRoute-<标签>-win64.exe` 与 `SmartRoute-<标签>-source.zip` → 自动上传到对应 Release；也可以在 Actions 页面手动运行（只打包，产物在 Artifacts 里）。本机等价命令：`python tests.py` → `python -m PyInstaller SmartRoute.spec --noconfirm --clean` → `python package.py --tag v2.3`。
+- 自动打包：仓库带 GitHub Actions 工作流（`.github/workflows/build.yml`），推送 `v*` 标签时自动跑 `tests.py` → PyInstaller 打包 → 用 `package.py` 生成 `SmartRoute-<标签>-win64.exe` 与 `SmartRoute-<标签>-source.zip` → 自动上传到对应 Release；也可以在 Actions 页面手动运行（只打包，产物在 Artifacts 里）。本机等价命令：`python tests.py` → `python -m PyInstaller SmartRoute.spec --noconfirm --clean` → `python package.py --tag v2.5`。
 
 ## 版本记录
+
+### v2.5
+
+- **安全 / 防泄漏**：拦截 HTTP / SOCKS5 指向本程序自身监听端口的请求（HTTP 返回 403、SOCKS5 返回「不允许的连接」），彻底消除「自己转给自己」的递归死循环；安全 DNS 模式下分流判定与回环判断全程只走 DoH，不触发系统 DNS；DoH 同时取 A / AAAA 全部记录并按保守策略分流——全部国内才直连，任一境外、解析失败或无法分类一律走代理。
+- **长连接**：重写双向隧道 `_pump`——空闲上限 30 分钟、两端开启 TCP Keepalive、单向 EOF 后保留另一方向传输（半关闭宽限期 8 秒），SSH、WebSocket、长轮询不再被 5 分钟静默超时误断。
+- **节点切换**：新增独立的节点切换互斥锁，GUI 手动切换、看护线程与启动线程共用，拿不到锁直接跳过不排队；切换失败仍回滚原节点，持有锁时递归调用不会重入。
+- **协议兼容**：明文 `ws://` 经 HTTP 代理时保留 `Connection: Upgrade` / `Upgrade` 请求头，收到 `101` 后切换双向隧道，未升级则完整转发响应。
+- **稳定性**：状态文件改为原子写入（临时文件 + fsync + 替换），写入中断不破坏原文件；进程 PID 反查改为精确双端口匹配并去掉跨连接缓存，避免端口复用错配；监听端口统一登记（含动态端口），连接排队上限提高；空 body 的 POST / PUT / PATCH 补齐 `Content-Length: 0`；非法端口请求返回 400。
+- **测试**：`tests.py` 扩充到 247 项全部通过（Python 3.10 与 3.14 实测），新增回归覆盖自回环拦截、长连接与半关闭、节点切换互斥、DoH 多记录与安全 DNS 零泄漏、WebSocket Upgrade、状态文件原子写、PID 精确匹配与端口登记。
 
 ### v2.4
 
