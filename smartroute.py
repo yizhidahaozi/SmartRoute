@@ -1672,15 +1672,22 @@ def build_pac():
         tail = "PROXY 127.0.0.1:%d" % port
     else:
         tail = "PROXY 127.0.0.1:%d; DIRECT" % port
+    dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+    safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+    # safe DNS 模式不让 PAC 把普通主机名绕过本地代理，否则浏览器会自行查询系统 DNS。
+    local_rule = ('if (host === "localhost" || host === "127.0.0.1") return "DIRECT";'
+                  if safe_dns else
+                  'if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";')
     return ("""function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  if (isInNet(host, "10.0.0.0", "255.0.0.0")) return "DIRECT";
-  if (isInNet(host, "172.16.0.0", "255.240.0.0")) return "DIRECT";
-  if (isInNet(host, "192.168.0.0", "255.255.0.0")) return "DIRECT";
-  if (isInNet(host, "169.254.0.0", "255.255.0.0")) return "DIRECT";
+  %s
+  var isIPv4 = /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host);
+  if (isIPv4 && (isInNet(host, "10.0.0.0", "255.0.0.0") ||
+                 isInNet(host, "172.16.0.0", "255.240.0.0") ||
+                 isInNet(host, "192.168.0.0", "255.255.0.0") ||
+                 isInNet(host, "169.254.0.0", "255.255.0.0"))) return "DIRECT";
   return "%s";
 }
-""" % tail).encode("utf-8")
+""" % (local_rule, tail)).encode("utf-8")
 
 
 def _port_free(port):
