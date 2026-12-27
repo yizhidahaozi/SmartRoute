@@ -135,11 +135,12 @@ def test_subscription():
         "trojan://pass123@0.0.0.0:443#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%2034GB",
         "trojan://pass123@hk.example.com:443#%E5%AE%98%E7%BD%91%E5%AE%A2%E6%9C%8D",
         "trojan://pass123@jp.example.com:443#%E9%87%8D%E5%A4%8D%E8%8A%82%E7%82%B9",
+        "trojan://pass456@jp.example.com:443#%E4%B8%8D%E5%90%8C%E5%AF%86%E7%A0%81",
     ]
     b64 = base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
     nodes = sr.parse_subscription(b64)
     names = [n.get("remark") for n in nodes]
-    check("base64 订阅解出 1 个真实节点", len(nodes) == 1, str(names))
+    check("base64 订阅解出 2 个不同身份的真实节点", len(nodes) == 2, str(names))
     check("广告节点（0.0.0.0 / 剩余流量 / 官网）被过滤",
           not any(w in " ".join(str(x) for x in names)
                   for w in ("剩余", "官网", "客服")), str(names))
@@ -147,7 +148,8 @@ def test_subscription():
     check("Trojan 字段解析正确",
           n.get("proto") == "trojan" and n.get("host") == "jp.example.com"
           and str(n.get("port")) == "443", str(n.get("proto")))
-    check("重复节点去重", len(nodes) == 1)
+    check("同凭据重复节点去重、不同密码节点保留",
+          len(nodes) == 2 and {x.get("pass") for x in nodes} == {"pass123", "pass456"})
     check("Clash YAML 不误当分享链接", sr.parse_subscription("proxies:\n  - name: a") == [])
 
 
