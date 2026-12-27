@@ -306,6 +306,71 @@ def test_doh_fail_closed_direct():
         sr.socket.create_connection = saved_create
 
 
+def test_node_switch_rollback_and_stale_upstream():
+    print("== 节点回滚与失效上游清理 ==")
+    names = ("core_cfg", "pool_nodes", "_precheck_nodes", "_current_key",
+             "core_running", "start_core", "test_core", "stop_core",
+             "_fallback_subscriptions", "save_rules_quiet", "notify_ui", "log")
+    saved = {n: getattr(sr, n) for n in names}
+    c = {"node": {"host": "old.example", "port": 443, "proto": "vmess"},
+         "pool_idx": 0, "pool": [{"host": "candidate.example", "port": 443}],
+         "pool_url": "old-sub", "last_fetch": 123, "sub_url": "old-sub", "link": "old-sub"}
+    running = [True]
+    starts = []
+    try:
+        sr.core_cfg = lambda: c
+        sr.pool_nodes = lambda: list(c["pool"])
+        sr._precheck_nodes = lambda nodes: [True] * len(nodes)
+        sr._current_key = lambda: None
+        sr.core_running = lambda: running[0]
+        def start(node):
+            starts.append((node or {}).get("host"))
+            running[0] = True
+            return True
+        sr.start_core = start
+        sr.test_core = lambda: ((c["node"].get("host") == "old.example"),
+                                "candidate rejected")
+        sr.stop_core = lambda: running.__setitem__(0, False)
+        sr._fallback_subscriptions = lambda: False
+        sr.save_rules_quiet = lambda: None
+        sr.notify_ui = lambda: None
+        sr.log = lambda *a, **k: None
+        result = sr.switch_node()
+        check("切换失败后重新启动并验证原节点",
+              result is False and starts == ["candidate.example", "old.example"]
+              and c["node"].get("host") == "old.example" and running[0],
+              "starts=%s node=%s running=%s" % (starts, c["node"], running[0]))
+        check("失败回滚恢复订阅池及订阅 URL",
+              c["pool"][0]["host"] == "candidate.example"
+              and c["pool_url"] == "old-sub" and c["sub_url"] == "old-sub",
+              str(c))
+    finally:
+        for n, v in saved.items():
+            setattr(sr, n, v)
+
+    state_saved = sr.STATE
+    names = ("core_cfg", "up_cfg", "arp_hosts", "_probe", "_is_self", "save_state", "log")
+    saved = {n: getattr(sr, n) for n in names}
+    try:
+        sr.STATE = {"last_good": "dead.example", "port": 1080, "mode": "socks", "ts": 1}
+        sr.core_cfg = lambda: {"enabled": False}
+        sr.up_cfg = lambda: {"enabled": True}
+        sr.arp_hosts = lambda: []
+        sr._probe = lambda host, port: None
+        sr._is_self = lambda host, port: False
+        sr.save_state = lambda state: None
+        sr.log = lambda *a, **k: None
+        found = sr.scan_upstream()
+        check("全量扫描无可用上游时清除 last_good",
+              found is None and sr.STATE["last_good"] is None
+              and sr.STATE["port"] is None and sr.STATE["mode"] is None,
+              str(sr.STATE))
+    finally:
+        sr.STATE = state_saved
+        for n, v in saved.items():
+            setattr(sr, n, v)
+
+
 def test_update():
     print("== 在线更新：只检查、提示，不自动安装 ==")
     check("版本号比较", sr._ver_tuple("2.10") > sr._ver_tuple("2.2")
@@ -685,6 +750,7 @@ if __name__ == "__main__":
                test_pac, test_subscription, test_helpers, test_log_async,
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,
+               test_node_switch_rollback_and_stale_upstream,
                test_upstream_auth,
                test_guard_health_helpers, test_lang, test_smart_download):
         fn()
