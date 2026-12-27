@@ -747,16 +747,14 @@ if IS_WIN:
         return False
 
     def set_system_proxy(url, static_proxy=None):
-        """接管系统代理：PAC 自动配置 + 静态代理双写。
-        PAC 只对浏览器等 WinINET 程序生效，静态代理才能覆盖
-        Electron / Java / Qt / 命令行 / 游戏等只读 ProxyServer 的程序。
-        返回原配置（已滤掉本程序自己的值），供恢复时精确还原。"""
+        """接管系统代理：完整读取原值后写入；任一步失败都回滚并向调用方报告失败。"""
         old = dict((k, None) for k in PROXY_KEYS)
         if not IS_WIN:
             return old
         port = globals().get("PROXY_PORT", 8899)
         if static_proxy is None:
             static_proxy = "127.0.0.1:%d" % port
+        key = None
         try:
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
@@ -766,7 +764,7 @@ if IS_WIN:
             for name in PROXY_KEYS:
                 try:
                     v = winreg.QueryValueEx(key, name)[0]
-                except Exception:
+                except FileNotFoundError:
                     continue
                 old[name] = None if _own_value(name, v, port) else v
             winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
@@ -774,11 +772,23 @@ if IS_WIN:
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
             winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
             winreg.CloseKey(key)
+            key = None
             wininet.InternetSetOptionW(None, 39, None, 0)  # SETTINGS_CHANGED
             wininet.InternetSetOptionW(None, 37, None, 0)  # REFRESH
+            return old
         except Exception as e:
+            if key is not None:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+            # 部分注册表写入成功时也必须恢复快照，不能留下半接管状态。
+            try:
+                restore_system_proxy(old)
+            except Exception as rollback_error:
+                log("系统代理写入失败且回滚失败：%s" % rollback_error, "错误")
             log("设置系统代理失败：%s" % e, "警告")
-        return old
+            raise RuntimeError("设置系统代理失败：%s" % e)
 
     def restore_system_proxy(old):
         if not IS_WIN or not old:
