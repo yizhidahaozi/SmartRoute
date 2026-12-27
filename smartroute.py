@@ -367,6 +367,42 @@ LOG_PATH = LOG_DIR / "router.log"
 STATE_PATH = BASE / "smartroute_state.json"
 BACKUP_DIR = BASE / "备份"              # 只放配置快照 rules_*.json
 ICON_NAME = "smartroute.ico"
+INSTANCE_LOCK_PATH = BASE / ".smartroute.lock"
+_INSTANCE_LOCK_HANDLE = None
+
+
+def acquire_instance_lock():
+    """跨平台单实例文件锁；锁由操作系统在进程退出时自动释放。"""
+    global _INSTANCE_LOCK_HANDLE
+    if _INSTANCE_LOCK_HANDLE is not None:
+        return True
+    try:
+        INSTANCE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(INSTANCE_LOCK_PATH, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                handle.close()
+                return False
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                handle.close()
+                return False
+        _INSTANCE_LOCK_HANDLE = handle
+        return True
+    except Exception as e:
+        log("单实例锁创建失败：%s" % e, "错误")
+        return False
 
 
 def _ensure_data(filename):
@@ -6862,6 +6898,10 @@ TRAY = None
 
 def main():
     global RULES, RULES_ENGINE, PROXY_SERVER, PAC_SERVER, PROXY_PORT, OLD_PROXY, SOCKS_SERVER
+
+    if not acquire_instance_lock():
+        print("SmartRoute 已在运行，本次启动已取消。")
+        return False
 
     _ensure_data("rules.json")
     _ensure_data("china_ip_list.txt")
