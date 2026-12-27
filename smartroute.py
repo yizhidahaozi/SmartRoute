@@ -1060,9 +1060,11 @@ class RuleEngine:
                 return cached[0]
         ip = None
         dcfg = self.raw.get("dns") if isinstance(self.raw, dict) else None
-        if isinstance(dcfg, dict) and dcfg.get("safe"):
-            ip = _doh_resolve(host, dcfg)   # 安全 DNS：经代理 DoH 解析，失败自动回退系统 DNS
-        if not ip:
+        safe_dns = isinstance(dcfg, dict) and bool(dcfg.get("safe"))
+        if safe_dns:
+            # 安全 DNS 模式必须 fail-closed；DoH 不可用时不能偷偷查询系统 DNS。
+            ip = _doh_resolve(host, dcfg)
+        else:
             for fam in (socket.AF_INET, socket.AF_INET6):
                 try:
                     infos = socket.getaddrinfo(host, None, fam)
@@ -3560,6 +3562,21 @@ def _connect_upstream(up, host, port):
     return s
 
 
+def _connect_direct(host, port, timeout=6):
+    """建立直连。dns.safe 开启时，域名必须先经 DoH 解析，失败即阻断。"""
+    target = str(host or "").strip().strip("[]")
+    try:
+        ipaddress.ip_address(target)
+    except ValueError:
+        dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+        if isinstance(dcfg, dict) and dcfg.get("safe"):
+            ip = RULES_ENGINE.resolve(target)
+            if not ip:
+                raise RuntimeError("安全 DNS 解析失败，已阻断直连")
+            target = ip
+    return socket.create_connection((target, int(port)), timeout=timeout)
+
+
 def _pump(a, b):
     TRAFFIC["conn"] += 1
     try:
@@ -3707,7 +3724,7 @@ class Socks5Handler(socketserver.BaseRequestHandler):
                     self._reply(5)
                     return
             if tunnel is None:
-                tunnel = socket.create_connection((host, port), timeout=8)
+                tunnel = _connect_direct(host, port, timeout=8)
             self._reply(0)  # 成功
             cli.settimeout(None)
             _pump(cli, tunnel)
@@ -3797,7 +3814,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         return
                     log("暂无可用上游，自动改用直连", "自动")
             if tunnel is None:
-                tunnel = socket.create_connection((host, port), timeout=6)
+                tunnel = _connect_direct(host, port, timeout=6)
             self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             _pump(self.connection, tunnel)
         except Exception as e:
@@ -3850,7 +3867,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 user, pw = _upstream_auth(up)
                 proxy_auth = _http_auth_line(user, pw) if user else None
             else:
-                target = socket.create_connection((host, port), timeout=6)
+                target = _connect_direct(host, port, timeout=6)
                 req_target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
                 proxy_auth = None
             lines = [
