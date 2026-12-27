@@ -890,6 +890,52 @@ def test_upstream_auth():
         sr.RULES.update(saved)
 
 
+def test_proxy_recovery_helpers():
+    print("== Windows 系统代理快照恢复计划 ==")
+    saved_path = sr.PROXY_BACKUP_PATH
+    import tempfile
+    import shutil
+    tmp = Path(tempfile.mkdtemp(prefix="sr_proxy_"))
+    try:
+        sr.PROXY_BACKUP_PATH = tmp / "proxy_backup.json"
+        original = {
+            "AutoConfigURL": "https://proxy.example/pac",
+            "ProxyEnable": 1,
+            "ProxyServer": "proxy.example:8080",
+            "ProxyOverride": "localhost;*.internal",
+        }
+        managed = {
+            "AutoConfigURL": "http://127.0.0.1:8765/proxy.pac",
+            "ProxyEnable": 1,
+            "ProxyServer": "127.0.0.1:9911",
+            "ProxyOverride": "localhost;127.*",
+        }
+        sr._save_proxy_snapshot(original, managed["AutoConfigURL"],
+                                managed["ProxyServer"], managed["ProxyOverride"])
+        loaded = sr._load_proxy_snapshot()
+        check("代理快照原子保存并可重新读取",
+              loaded is not None and all(loaded.get(k) == v for k, v in original.items())
+              and loaded.get("__managed__") == managed, str(loaded))
+        plan = sr._proxy_restore_plan(loaded, managed, port=8899)
+        check("恢复计划使用持久化的接管端口而非默认端口",
+              plan == original, str(plan))
+        changed = dict(managed)
+        changed["ProxyOverride"] = "user-custom-bypass"
+        plan2 = sr._proxy_restore_plan(loaded, changed, port=8899)
+        check("用户后来修改的 ProxyOverride 不会被覆盖",
+              "ProxyOverride" not in plan2 and plan2.get("ProxyServer") == original["ProxyServer"],
+              str(plan2))
+        not_owned = dict(original)
+        plan3 = sr._proxy_restore_plan(loaded, not_owned, port=8899)
+        check("当前注册表不再含 SmartRoute 接管标记时不恢复旧快照",
+              plan3 == {}, str(plan3))
+        check("清理代理快照成功", sr._clear_proxy_snapshot()
+              and not sr.PROXY_BACKUP_PATH.exists())
+    finally:
+        sr.PROXY_BACKUP_PATH = saved_path
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
 def test_guard_health_helpers():
     print("== 守护 / 体检 辅助 ==")
     st = sr.read_system_proxy()
@@ -1073,7 +1119,7 @@ if __name__ == "__main__":
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
                test_upstream_auth,
-               test_guard_health_helpers, test_lang, test_smart_download):
+               test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
     if FAIL:
