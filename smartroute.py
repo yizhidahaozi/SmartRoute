@@ -2192,9 +2192,9 @@ def hist_items():
 
 def _sub_name(url):
     try:
-        return urlparse(url).hostname or url
+        return urlparse(url).hostname or "未知订阅"
     except Exception:
-        return url
+        return "未知订阅"
 
 
 def _link_brief(url):
@@ -2202,7 +2202,10 @@ def _link_brief(url):
         n = parse_share_link(url)
         return "%s %s:%s" % (str(n.get("proto") or "").upper(), n.get("host"), n.get("port"))
     except Exception:
-        return url[:48]
+        try:
+            return urlparse(url).hostname or "未知节点"
+        except Exception:
+            return "未知节点"
 
 
 def pool_set(nodes, keep_current=None):
@@ -5359,7 +5362,7 @@ def build_gui(config):
             try:
                 text = fetch_subscription(url)
             except Exception as e:
-                err_text = str(e)
+                err_text = str(e).replace(url, _sub_name(url))
                 root.after(0, lambda err=err_text: _sub_fail("订阅拉取失败：%s" % err))
                 return
             try:
@@ -5944,7 +5947,7 @@ def build_gui(config):
                 text = fetch_subscription(url)
                 nodes = parse_subscription(text)
             except Exception as e:
-                err_text = str(e)
+                err_text = str(e).replace(url, _sub_name(url))
                 root.after(0, lambda err=err_text: _sub_pick_refresh_fail("更新订阅失败：%s" % err))
                 return
             if not nodes:
