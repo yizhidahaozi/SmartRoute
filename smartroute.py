@@ -1249,7 +1249,7 @@ def test_upstream(host, port, mode="http"):
             status = int(parts[1])
         except ValueError:
             return False
-        return status == 200
+        return status in (200, 407)
     except Exception:
         return False
     finally:
@@ -6993,21 +6993,38 @@ def build_gui(config):
             return
         u = up_cfg()
         try:
-            pid = save_upstream_profile(
-                h, int(p), str(u.get("proto") or "http"),
-                auth_user=auth_user_var.get().strip(),
-                auth_pass=auth_pass_var.get())
+            port = int(p)
+            proto = str(u.get("proto") or "http").lower()
+            if not 1 <= port <= 65535:
+                raise ValueError("端口范围必须是 1-65535")
         except Exception as e:
             messagebox.showwarning("提示", str(e))
             return
-        u["enabled"] = True
-        up_en_var.set(True)
-        save_rules()
-        refresh_profile_combo()
-        refresh_up()
-        log("上游已保存并切换为 %s:%s" % (h, p), "自动")
+        candidate = {"host": h, "port": port, "proto": proto,
+                     "auth_user": auth_user_var.get().strip(),
+                     "auth_pass": auth_pass_var.get(),
+                     "name": "%s:%d (%s)" % (h, port, proto.upper())}
         if core_cfg().get("enabled"):
-            log("注意：多功能订阅还开着，它优先。要用这个上游，先在「多功能订阅」页点「停用」", "警告")
+            messagebox.showwarning("暂不能切换", "多功能订阅当前独占上游。请先停用多功能订阅。")
+            return
+        def verify_then_save():
+            ok, elapsed, detail = test_upstream_profile(candidate)
+            def finish():
+                if not ok:
+                    log("手动上游验证失败：%s（%s）" % (candidate["name"], detail), "警告")
+                    messagebox.showwarning("未保存", "代理隧道验证失败：%s\n当前上游保持不变。" % detail)
+                    return
+                save_upstream_profile(h, port, proto, auth_user=candidate["auth_user"],
+                                      auth_pass=candidate["auth_pass"])
+                up_cfg()["enabled"] = True
+                up_en_var.set(True)
+                save_rules()
+                refresh_profile_combo()
+                refresh_up()
+                log("已验证并切换上游：%s，延迟 %d ms" % (candidate["name"], elapsed), "自动")
+                messagebox.showinfo("切换成功", "%s 已验证可用，延迟 %d ms。" % (candidate["name"], elapsed))
+            root.after(0, finish)
+        threading.Thread(target=verify_then_save, daemon=True).start()
 
     def auto_upstream():
         u = up_cfg()
