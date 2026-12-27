@@ -3091,11 +3091,34 @@ def test_nodes_real_latency(nodes, timeout=5.0, workers=4, on_result=None):
     return results
 
 
+RULES_SAVE_LOCK = threading.RLock()
+
+
+def _write_rules_atomic():
+    """在进程内串行化规则保存，并通过同目录原子替换避免半截 JSON。"""
+    RULES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with RULES_SAVE_LOCK:
+        payload = json.dumps(RULES, ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=RULES_PATH.name + ".",
+                                        suffix=".tmp", dir=str(RULES_PATH.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, str(RULES_PATH))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
 def save_rules_quiet():
     """保存规则（静默，失败只写日志）"""
     try:
-        with open(RULES_PATH, "w", encoding="utf-8") as f:
-            json.dump(RULES, f, ensure_ascii=False, indent=2)
+        _write_rules_atomic()
     except Exception as e:
         log("规则保存失败：%s" % e, "警告")
 
@@ -5383,8 +5406,7 @@ def build_gui(config):
         if RULES_PATH.exists():
             shutil.copy2(str(RULES_PATH), str(BACKUP_DIR / ("rules_%s.json" % time.strftime("%Y%m%d_%H%M%S"))))
             _prune_backups()
-        with open(RULES_PATH, "w", encoding="utf-8") as f:
-            json.dump(RULES, f, ensure_ascii=False, indent=2)
+        _write_rules_atomic()
         RULES_ENGINE.reload(RULES)
 
     def set_proc_rule(action):
