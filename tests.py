@@ -858,6 +858,39 @@ def test_upstream_profiles():
         sr.STATE.update(saved_state)
 
 
+
+def test_upstream_health_helpers():
+    print("== 多上游健康状态与延迟排序 ==")
+    saved = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.RULES["core"] = {"enabled": False}
+        sr.RULES["upstream"] = {"enabled": True, "mode": "auto", "profiles": []}
+        slow = sr.save_upstream_profile("192.168.1.31", 8080, "http", name="慢代理")
+        fast = sr.save_upstream_profile("192.168.1.32", 8080, "http", name="快代理")
+        check("新代理健康状态默认为 unknown",
+              all(p.get("health") == "unknown" for p in sr.upstream_profiles()))
+        check("可持久化成功检测结果和延迟",
+              sr.update_upstream_profile_health(slow, True, 180, "")
+              and next(p for p in sr.upstream_profiles() if p["id"] == slow).get("latency_ms") == 180)
+        check("失败计数递增且记录失败状态",
+              sr.update_upstream_profile_health(fast, False, 40, "认证失败")
+              and next(p for p in sr.upstream_profiles() if p["id"] == fast).get("failures") == 1
+              and next(p for p in sr.upstream_profiles() if p["id"] == fast).get("health") == "bad")
+        sr.update_upstream_profile_health(fast, False, 45, "仍失败")
+        check("连续失败次数持续累加",
+              next(p for p in sr.upstream_profiles() if p["id"] == fast).get("failures") == 2)
+        sr.update_upstream_profile_health(fast, True, 25, "")
+        check("恢复可用后失败计数清零",
+              next(p for p in sr.upstream_profiles() if p["id"] == fast).get("failures") == 0)
+        order = [p["id"] for p in sr.upstream_health_summary()]
+        check("健康代理优先且按延迟升序排列", order == [fast, slow], str(order))
+        check("健康检测不会擅自改变当前选中的上游",
+              sr.up_cfg().get("selected_profile") == fast)
+    finally:
+        sr.RULES.clear()
+        sr.RULES.update(saved)
+
+
 def test_upstream_auth():
     print("== 上游代理认证 ==")
     http_node = sr.parse_share_link("http://alice:secret@proxy.example/path")
@@ -1190,7 +1223,7 @@ if __name__ == "__main__":
                test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
-               test_upstream_profile_tunnel_check, test_upstream_profiles, test_upstream_auth,
+               test_upstream_profile_tunnel_check, test_upstream_profiles, test_upstream_health_helpers, test_upstream_auth,
                test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
