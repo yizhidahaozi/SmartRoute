@@ -809,9 +809,14 @@ if IS_WIN:
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
             else:
                 winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, old["ProxyServer"])
-            if old["ProxyOverride"] is not None:
+            if old["ProxyOverride"] is None:
+                try:
+                    winreg.DeleteValue(key, "ProxyOverride")
+                except Exception:
+                    pass
+            else:
                 winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, old["ProxyOverride"])
-            if old["ProxyEnable"] is not None and old["ProxyServer"] is not None:
+            if old["ProxyEnable"] is not None:
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, old["ProxyEnable"])
             winreg.CloseKey(key)
             wininet.InternetSetOptionW(None, 39, None, 0)
@@ -2278,6 +2283,8 @@ def switch_node(reason="", manual_index=None):
     orig_node = dict(c.get("node") or {})
     orig_idx = int(c.get("pool_idx") or 0)
     orig_sub_url, orig_link = c.get("sub_url"), c.get("link")
+    orig_pool = list(c.get("pool") or [])
+    orig_pool_url, orig_last_fetch = c.get("pool_url"), c.get("last_fetch")
     # 仅当切换前内核正在运行，失败回滚时才重新拉起旧节点。
     was_running = core_running()
     for i in test_order:
@@ -2303,6 +2310,9 @@ def switch_node(reason="", manual_index=None):
     c["pool_idx"] = orig_idx
     c["sub_url"] = orig_sub_url
     c["link"] = orig_link
+    c["pool"] = orig_pool
+    c["pool_url"] = orig_pool_url
+    c["last_fetch"] = orig_last_fetch
     save_rules_quiet()
     if was_running and orig_node.get("host"):
         if start_core(orig_node):
