@@ -637,6 +637,18 @@ def test_plain_http_upstream_forwarding():
 
 def test_upstream_auth():
     print("== 上游代理认证 ==")
+    http_node = sr.parse_share_link("http://alice:secret@proxy.example/path")
+    socks_node = sr.parse_share_link("socks5://bob:pw@proxy.example")
+    http_out = sr.build_xray_config(http_node, 19001, 19002)["outbounds"][0]
+    socks_out = sr.build_xray_config(socks_node, 19001, 19002)["outbounds"][0]
+    check("HTTP 节点默认端口为 8080 且认证进入 Xray 配置",
+          http_node["port"] == 8080
+          and http_out["settings"]["servers"][0]["users"] == [{"user": "alice", "pass": "secret"}],
+          str(http_out))
+    check("SOCKS5 节点默认端口 1080 且认证进入 Xray 配置",
+          socks_node["port"] == 1080
+          and socks_out["settings"]["servers"][0]["users"] == [{"user": "bob", "pass": "pw"}],
+          str(socks_out))
     saved = json.loads(json.dumps(sr.RULES))
     try:
         sr.RULES["core"] = {"enabled": False}
