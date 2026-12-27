@@ -5509,15 +5509,34 @@ def build_gui(config):
         profiles = upstream_profiles()
         if not 0 <= idx < len(profiles):
             return
-        p = select_upstream_profile(profiles[idx]["id"])
-        host_var.set(p["host"])
-        port_var.set(str(p["port"]))
-        auth_user_var.set(p["auth_user"])
-        auth_pass_var.set(p["auth_pass"])
-        up_en_var.set(True)
-        save_rules()
-        refresh_up()
-        log("已手动切换上游代理：%s" % p["name"], "自动")
+        candidate = profiles[idx]
+        if core_cfg().get("enabled"):
+            messagebox.showwarning("暂不能切换", "多功能订阅当前独占上游。请先停用多功能订阅，再切换局域网上游。")
+            refresh_profile_combo()
+            return
+
+        def verify_then_switch():
+            ok, elapsed, detail = test_upstream_profile(candidate)
+            def finish():
+                if not ok:
+                    log("上游切换验证失败：%s（%s）" % (candidate["name"], detail), "警告")
+                    messagebox.showwarning("切换未执行", "%s 验证失败：%s\n当前上游保持不变。" % (candidate["name"], detail))
+                    refresh_profile_combo()
+                    return
+                p = select_upstream_profile(candidate["id"])
+                up_cfg()["enabled"] = True
+                up_en_var.set(True)
+                host_var.set(p["host"])
+                port_var.set(str(p["port"]))
+                auth_user_var.set(p["auth_user"])
+                auth_pass_var.set(p["auth_pass"])
+                save_rules()
+                refresh_profile_combo()
+                refresh_up()
+                log("已切换上游：%s，隧道延迟 %d ms" % (p["name"], elapsed), "自动")
+                messagebox.showinfo("切换成功", "%s 已通过真实隧道验证，延迟 %d ms。" % (p["name"], elapsed))
+            root.after(0, finish)
+        threading.Thread(target=verify_then_switch, daemon=True).start()
 
     def test_selected_profile():
         idx = profile_combo.current()
@@ -5526,9 +5545,12 @@ def build_gui(config):
             messagebox.showinfo("提示", "请先选择一个上游代理")
             return
         p = profiles[idx]
-        ok = test_upstream(p["host"], p["port"], p["proto"])
-        log("上游测试 %s：%s" % (p["name"], "连接成功" if ok else "连接失败"), "自动" if ok else "警告")
-        messagebox.showinfo("上游测试", "%s：%s" % (p["name"], "连接成功" if ok else "连接失败"))
+        def work():
+            ok, elapsed, detail = test_upstream_profile(p)
+            msg = "%s：%s（%d ms）%s" % (p["name"], "隧道可用" if ok else "测试失败", elapsed, "" if ok else "；" + detail)
+            log("上游测试 " + msg, "自动" if ok else "警告")
+            root.after(0, lambda: messagebox.showinfo("上游测试", msg))
+        threading.Thread(target=work, daemon=True).start()
 
     def delete_selected_profile():
         idx = profile_combo.current()
