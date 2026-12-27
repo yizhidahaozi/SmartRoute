@@ -3517,9 +3517,24 @@ def _http_auth_line(user, pw):
     return "Proxy-Authorization: Basic %s" % token
 
 
+def _connect_upstream_socket(up, timeout=4):
+    """连接上游代理端点；安全 DNS 模式要求使用 IP，避免启动隧道前泄漏系统 DNS。"""
+    host = str(up[0] or "").strip()
+    dcfg = RULES.get("dns") if isinstance(RULES, dict) else None
+    if isinstance(dcfg, dict) and dcfg.get("safe"):
+        if host.lower() == "localhost":
+            host = "127.0.0.1"
+        else:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                raise RuntimeError("安全 DNS 模式要求上游代理地址填写 IP，已阻断系统 DNS 查询")
+    return socket.create_connection((host, int(up[1])), timeout=timeout)
+
+
 def _connect_upstream(up, host, port):
     user, pw = _upstream_auth(up)
-    s = socket.create_connection((up[0], int(up[1])), timeout=4)
+    s = _connect_upstream_socket(up, timeout=4)
     s.settimeout(4)
     if up[2] == "socks":
         if user:
@@ -3872,7 +3887,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 proxy_auth = None
             elif use_up:
                 # 普通 HTTP 代理使用 absolute-form；不能对其发送 CONNECT 隧道。
-                target = socket.create_connection((up[0], int(up[1])), timeout=4)
+                target = _connect_upstream_socket(up, timeout=4)
                 req_target = raw_url
                 user, pw = _upstream_auth(up)
                 proxy_auth = _http_auth_line(user, pw) if user else None
