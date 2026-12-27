@@ -3330,21 +3330,36 @@ def _ver_tuple(v):
     return tuple(out)
 
 
+def _require_https_url(url, label="更新地址"):
+    parsed = urlparse(str(url or "").strip())
+    if (parsed.scheme.lower() != "https" or not parsed.hostname
+            or parsed.username or parsed.password):
+        raise ValueError("%s必须是无账号密码的 HTTPS URL" % label)
+    return parsed
+
+
 def parse_manifest(text):
-    """解析更新清单。格式：
-    {"version": "2.3", "url": "直接下载地址", "page": "发布页（可选）",
-     "sha256": "（可选，下载后核对）", "notes": "更新说明（可选）"}"""
+    """解析并校验更新清单；下载地址必须 HTTPS，SHA256 若提供必须为完整 64 位。"""
     try:
         d = json.loads(text)
     except Exception as e:
         raise ValueError(L("更新清单不是合法 JSON：%s") % e)
     if not isinstance(d, dict) or not str(d.get("version") or "").strip():
         raise ValueError(L("更新清单格式不对：缺少 version 字段"))
+    url = str(d.get("url") or "").strip()
+    page = str(d.get("page") or url).strip()
+    sha256 = str(d.get("sha256") or "").strip().lower()
+    if url:
+        _require_https_url(url, "更新包下载地址")
+    if page:
+        _require_https_url(page, "更新发布页")
+    if sha256 and (len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256)):
+        raise ValueError("更新清单 SHA256 必须是 64 位十六进制字符串")
     return {
         "version": str(d.get("version")).strip(),
-        "url": str(d.get("url") or "").strip(),
-        "page": str(d.get("page") or d.get("url") or "").strip(),
-        "sha256": str(d.get("sha256") or "").strip().lower(),
+        "url": url,
+        "page": page,
+        "sha256": sha256,
         "notes": str(d.get("notes") or "").strip(),
     }
 
@@ -3355,6 +3370,10 @@ def check_update(manifest_url=None, fetcher=None):
            else str(update_cfg().get("manifest") or "")).strip()
     if not url:
         return False, None, L("还没配置更新清单地址（填一个 JSON 清单的网址，例如 GitHub 上的 raw 链接）")
+    try:
+        _require_https_url(url, "更新清单地址")
+    except Exception as e:
+        return False, None, str(e)
     try:
         text = fetcher(url) if fetcher else fetch_subscription(url, timeout=12)
     except Exception as e:
@@ -3398,6 +3417,7 @@ def _dl_probe(url, route, timeout=8):
         req = urllib.request.Request(url, headers={
             "User-Agent": "SmartRoute/%s" % APP_VERSION, "Range": "bytes=0-0"})
         with _dl_opener(route).open(req, timeout=timeout) as r:
+            _require_https_url(r.geturl(), "更新包重定向地址")
             r.read(64)
             cr = r.headers.get("Content-Range") or ""
             status = int(getattr(r, "status", 200))
@@ -3424,6 +3444,7 @@ def _dl_range(url, route, start, end, timeout=30):
         "User-Agent": "SmartRoute/%s" % APP_VERSION,
         "Range": "bytes=%d-%d" % (start, end)})
     with _dl_opener(route).open(req, timeout=timeout) as r:
+        _require_https_url(r.geturl(), "更新包重定向地址")
         return r.read()
 
 
@@ -3440,6 +3461,7 @@ def _open_in_explorer(path):
 
 
 def smart_download(url, dest_path, progress=None, parts=4):
+    _require_https_url(url, "更新包下载地址")
     """智能加速下载（更新包用）：
       - 选路：按分流规则决定先直连还是先走本机引擎；一条不通自动换另一条
       - 加速：服务器支持 Range 且文件 ≥512KB 时，多连接分段并发下载（最多 4 段）
@@ -3475,6 +3497,7 @@ def smart_download(url, dest_path, progress=None, parts=4):
             if nparts == 1:
                 req = urllib.request.Request(url, headers={"User-Agent": "SmartRoute/%s" % APP_VERSION})
                 with _dl_opener(route).open(req, timeout=25) as r, open(tmp, "wb") as f:
+                    _require_https_url(r.geturl(), "更新包重定向地址")
                     while True:
                         chunk = r.read(65536)
                         if not chunk:
@@ -6377,6 +6400,18 @@ def build_gui(config):
 
         def do_download(m):
             if dl_state["busy"]:
+                return
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", str(m.get("sha256") or "")):
+                result_lbl.configure(fg=RED)
+                result_var.set(L("更新清单缺少有效 SHA256，已禁止下载不受校验的可执行文件。"))
+                clear_links()
+                return
+            try:
+                _require_https_url(m.get("url"), "更新包下载地址")
+            except Exception as e:
+                result_lbl.configure(fg=RED)
+                result_var.set(str(e))
+                clear_links()
                 return
             dl_state["busy"] = True
             clear_links()
