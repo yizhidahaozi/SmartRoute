@@ -1,7 +1,7 @@
 {
-  "version": "2.5",
-  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.5/SmartRoute-v2.5-win64.exe",
-  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.5",
-  "sha256": "66021dce59d45bc6d7e387cc2eb24b446f66295d696973a62fb336428bc74f3d",
-  "notes": "v2.5：安全与稳定性更新。拦截指向自身监听端口的代理请求，消除递归死循环；安全 DNS 判定全程只走 DoH，并支持多 A/AAAA 记录保守分流；双向隧道空闲上限 30 分钟、两端开启 Keepalive 并支持半关闭；节点切换增加独立互斥锁，失败回滚原节点；支持明文 ws:// 代理；状态文件原子写入、PID 精确匹配、监听端口统一登记。"
+  "version": "2.5.1",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.5.1/SmartRoute-v2.5.1-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.5.1",
+  "sha256": "868c2b89204fe06cc9149a0b78bd45864b8073e36e379721a70b8ecdfd7cd3f2",
+  "notes": "v2.5.1：修复多实例同时运行导致的分流异常与体检误报。Windows 改用独占端口绑定，启动时发现已有实例会提示先从托盘退出旧版本；接管系统代理时不再把本机 8899 / PAC 误存为原始设置，并自动纠正旧的污染快照，避免退出后断网。"
 }
