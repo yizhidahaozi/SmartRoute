@@ -816,7 +816,12 @@ if IS_WIN:
                     pass
             else:
                 winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, old["ProxyOverride"])
-            if old["ProxyEnable"] is not None:
+            if old["ProxyEnable"] is None:
+                try:
+                    winreg.DeleteValue(key, "ProxyEnable")
+                except Exception:
+                    pass
+            else:
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, old["ProxyEnable"])
             winreg.CloseKey(key)
             wininet.InternetSetOptionW(None, 39, None, 0)
