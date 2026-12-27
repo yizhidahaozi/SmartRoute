@@ -1224,6 +1224,7 @@ def _tcp_open(host, port, timeout=0.5):
 
 def test_upstream(host, port, mode="http"):
     """轻量协议识别；407 仅代表代理存在，不代表可直接使用。"""
+    s = None
     try:
         s = socket.create_connection((host, port), timeout=1.2)
         s.settimeout(1.2)
