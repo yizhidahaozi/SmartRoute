@@ -3650,75 +3650,94 @@ def _connect_upstream_socket(up, timeout=4):
 
 
 def _connect_upstream(up, host, port):
+    """通过 SOCKS5 或 HTTP CONNECT 建立上游隧道；握手失败时始终关闭 socket。"""
     user, pw = _upstream_auth(up)
     s = _connect_upstream_socket(up, timeout=4)
-    s.settimeout(4)
-    if up[2] == "socks":
-        if user:
-            s.sendall(b"\x05\x02\x00\x02")       # 无认证 或 账号密码
-        else:
-            s.sendall(b"\x05\x01\x00")
-        head = _recv_exact(s, 2)
-        if not head or head[0] != 5:
-            raise RuntimeError("上游 SOCKS 握手失败")
-        if head[1] == 2:
-            if not user:
-                raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
-            s.sendall(_socks_auth_packet(user, pw))
-            ar = _recv_exact(s, 2)
-            if not ar or ar[0] != 1 or ar[1] != 0:
-                raise RuntimeError("上游 SOCKS 账号或密码不对")
-        elif head[1] != 0:
-            raise RuntimeError("上游 SOCKS 不接受当前的认证方式")
-        hb = _idna_bytes(host)
-        if len(hb) > 255:
-            raise RuntimeError("目标域名过长")
-        req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack(">H", port)
-        s.sendall(req)
-        resp = _recv_exact(s, 4)
-        if not resp or resp[0] != 5 or resp[1] != 0:
-            raise RuntimeError("上游 SOCKS 连接失败")
-        atyp = resp[3]
-        if atyp == 1:
-            bound_len = 4
-        elif atyp == 4:
-            bound_len = 16
-        elif atyp == 3:
-            ln = _recv_exact(s, 1)
-            if not ln:
+    try:
+        s.settimeout(4)
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise RuntimeError("目标端口无效")
+        if up[2] == "socks":
+            methods = b"\x00\x02" if user else b"\x00"
+            s.sendall(b"\x05" + bytes([len(methods)]) + methods)
+            head = _recv_exact(s, 2)
+            if not head or head[0] != 5:
+                raise RuntimeError("上游 SOCKS 握手失败")
+            if head[1] == 2:
+                if not user:
+                    raise RuntimeError("上游 SOCKS 需要账号密码（去「上游代理」页填）")
+                s.sendall(_socks_auth_packet(user, pw))
+                ar = _recv_exact(s, 2)
+                if not ar or ar[0] != 1 or ar[1] != 0:
+                    raise RuntimeError("上游 SOCKS 账号或密码不对")
+            elif head[1] != 0:
+                raise RuntimeError("上游 SOCKS 不接受当前的认证方式")
+
+            target = str(host or "").strip().strip("[]")
+            try:
+                addr = ipaddress.ip_address(target)
+                atyp = 1 if addr.version == 4 else 4
+                address = addr.packed
+            except ValueError:
+                address = _idna_bytes(target)
+                if not address or len(address) > 255:
+                    raise RuntimeError("目标域名无效或过长")
+                atyp = 3
+                address = bytes([len(address)]) + address
+            s.sendall(b"\x05\x01\x00" + bytes([atyp]) + address + struct.pack(">H", port))
+            resp = _recv_exact(s, 4)
+            if not resp or resp[0] != 5 or resp[2] != 0:
+                raise RuntimeError("上游 SOCKS 响应无效")
+            if resp[1] != 0:
+                raise RuntimeError("上游 SOCKS 连接失败（状态 %d）" % resp[1])
+            if resp[3] == 1:
+                bound_len = 4
+            elif resp[3] == 4:
+                bound_len = 16
+            elif resp[3] == 3:
+                ln = _recv_exact(s, 1)
+                if not ln or ln[0] == 0:
+                    raise RuntimeError("上游 SOCKS 响应不完整")
+                bound_len = ln[0]
+            else:
+                raise RuntimeError("上游 SOCKS 返回未知地址类型")
+            if _recv_exact(s, bound_len + 2) is None:
                 raise RuntimeError("上游 SOCKS 响应不完整")
-            bound_len = ln[0]
-        else:
-            raise RuntimeError("上游 SOCKS 返回未知地址类型")
-        if _recv_exact(s, bound_len + 2) is None:
-            raise RuntimeError("上游 SOCKS 响应不完整")
+            return s
+
+        target = "[%s]:%d" % (host, port) if ":" in str(host) else "%s:%d" % (host, port)
+        req = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n" % (target, target)
+        if user:
+            req += _http_auth_line(user, pw) + "\r\n"
+        req += "\r\n"
+        s.sendall(req.encode("ascii", "ignore"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf and len(buf) < 8192:
+            chunk = s.recv(1)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\r\n\r\n" not in buf:
+            raise RuntimeError("上游代理响应头不完整或超过 8192 字节")
+        first = bytes(buf).split(b"\r\n", 1)[0]
+        try:
+            parts = first.decode("iso-8859-1").split(None, 2)
+            status = int(parts[1]) if len(parts) >= 2 else 0
+        except Exception:
+            status = 0
+        if status in (401, 407):
+            raise RuntimeError("上游代理账号或密码不对" if user
+                               else "上游代理需要账号密码（去「上游代理」页填）")
+        if status != 200:
+            raise RuntimeError("上游代理拒绝连接（HTTP %d）" % status)
         return s
-    target = "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
-    req = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n" % (target, target)
-    if user:
-        req += _http_auth_line(user, pw) + "\r\n"
-    req += "\r\n"
-    s.sendall(req.encode("ascii", "ignore"))
-    buf = b""
-    # 逐字节读取 CONNECT 响应头，避免一次 recv 把隧道建立后的首批数据也吞掉。
-    while b"\r\n\r\n" not in buf and len(buf) < 8192:
-        chunk = s.recv(1)
-        if not chunk:
-            break
-        buf += chunk
-    if not buf.startswith(b"HTTP/"):
-        raise RuntimeError("上游代理无响应")
-    first = buf.split(b"\r\n", 1)[0]
-    if b" 407 " in first or b" 401 " in first:
+    except Exception:
         try:
             s.close()
         except Exception:
             pass
-        raise RuntimeError("上游代理账号或密码不对" if user
-                           else "上游代理需要账号密码（去「上游代理」页填）")
-    if b" 200 " not in first:
-        raise RuntimeError("上游代理拒绝连接")
-    return s
+        raise
 
 
 def _connect_direct(host, port, timeout=6):
