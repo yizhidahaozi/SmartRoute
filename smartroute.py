@@ -4077,7 +4077,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             try:
-                self.connection.sendall(b"HTTP/1.1 100 Continue\\r\\n\\r\\n")
+                self.connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
             except Exception:
                 self.close_connection = True
                 return
