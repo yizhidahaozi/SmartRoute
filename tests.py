@@ -602,6 +602,8 @@ def test_import_export():
 def test_http_body_framing():
     print("== HTTP 请求体 framing ==")
     import io
+    check("CONNECT 隧道禁用 rfile 预读，避免 TLS 首包丢失",
+          sr.ProxyHandler.rbufsize == 0, str(sr.ProxyHandler.rbufsize))
     chunked = (b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n"
                b"X-Checksum: ok\r\n\r\n")
     got = sr._read_http_request_body(io.BytesIO(chunked),
