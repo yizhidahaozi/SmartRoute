@@ -397,6 +397,55 @@ def test_node_switch_rollback_and_stale_upstream():
             setattr(sr, n, v)
 
 
+def test_factory_reset_source_mode():
+    print("== 源码模式恢复出厂 ==")
+    import tempfile
+    import shutil
+    tmp = Path(tempfile.mkdtemp(prefix="sr_factory_"))
+    base = tmp / "app"
+    base.mkdir()
+    core = base / "核心"
+    logs = base / "日志"
+    backups = base / "备份"
+    for p in (core, logs, backups):
+        p.mkdir()
+    rules_path = base / "rules.json"
+    rules_path.write_text(json.dumps({"process_rules": {"custom.exe": "proxy"}}),
+                          encoding="utf-8")
+    state_saved = sr.STATE
+    saved_names = ("BASE", "BUNDLED", "RULES_PATH", "CORE_DIR", "LOG_DIR",
+                   "BACKUP_DIR", "STATE_PATH", "stop_core", "log",
+                   "flush_log_disk", "RULES_ENGINE")
+    saved = {n: getattr(sr, n) for n in saved_names}
+    old_rules = json.loads(json.dumps(sr.RULES))
+    try:
+        sr.BASE, sr.BUNDLED = base, base
+        sr.RULES_PATH, sr.CORE_DIR = rules_path, core
+        sr.LOG_DIR, sr.BACKUP_DIR = logs, backups
+        sr.STATE_PATH = base / "smartroute_state.json"
+        sr.STATE = {"last_good": "old.example"}
+        sr.RULES.clear()
+        sr.RULES.update({"process_rules": {"custom.exe": "proxy"}})
+        sr.stop_core = lambda: None
+        sr.log = lambda *a, **k: None
+        sr.flush_log_disk = lambda *a, **k: None
+        sr.RULES_ENGINE = type("_Engine", (), {"reload": lambda self, rules: None})()
+        ok, msg = sr.factory_reset()
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        check("源码模式真正恢复默认规则",
+              ok and data.get("default") == "auto"
+              and data.get("process_rules") == {} and data.get("domain_rules") == [],
+              "%s %s %s" % (ok, msg, data))
+        check("恢复出厂同时清空内存状态", sr.STATE == {})
+    finally:
+        sr.STATE = state_saved
+        sr.RULES.clear()
+        sr.RULES.update(old_rules)
+        for n, v in saved.items():
+            setattr(sr, n, v)
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
 def test_atomic_rules_save():
     print("== 规则文件原子保存 ==")
     import tempfile
@@ -862,6 +911,7 @@ if __name__ == "__main__":
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,
                test_http_body_framing,
+               test_factory_reset_source_mode,
                test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
