@@ -5353,18 +5353,20 @@ def build_gui(config):
     def on_subscribe(url):
         """拉订阅 → 选一个节点 → 只填进表单，不启动内核"""
         set_msg("正在拉取订阅…")
-        log("正在拉取订阅：%s" % url.split("?")[0], "自动")
+        log("正在拉取订阅：%s" % _sub_name(url), "自动")
 
         def work():
             try:
                 text = fetch_subscription(url)
             except Exception as e:
-                root.after(0, lambda: _sub_fail("订阅拉取失败：%s" % e))
+                err_text = str(e)
+                root.after(0, lambda err=err_text: _sub_fail("订阅拉取失败：%s" % err))
                 return
             try:
                 nodes = parse_subscription(text)
             except Exception as e:
-                root.after(0, lambda: _sub_fail("订阅内容解析失败：%s" % e))
+                err_text = str(e)
+                root.after(0, lambda err=err_text: _sub_fail("订阅内容解析失败：%s" % err))
                 return
             root.after(0, lambda: _sub_ready(url, nodes, text))
 
@@ -5942,7 +5944,8 @@ def build_gui(config):
                 text = fetch_subscription(url)
                 nodes = parse_subscription(text)
             except Exception as e:
-                root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：%s" % e))
+                err_text = str(e)
+                root.after(0, lambda err=err_text: _sub_pick_refresh_fail("更新订阅失败：%s" % err))
                 return
             if not nodes:
                 root.after(0, lambda: _sub_pick_refresh_fail("更新订阅失败：订阅里没解析出节点"))
