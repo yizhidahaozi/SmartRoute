@@ -317,7 +317,7 @@ def test_plain_http_upstream_forwarding():
     class _Target:
         def __init__(self):
             self.sent = b""
-            self.reads = [b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK", b""]
+            self.reads = [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", b""]
         def sendall(self, data):
             self.sent += data
         def recv(self, n):
