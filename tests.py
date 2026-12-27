@@ -681,6 +681,26 @@ def test_plain_http_upstream_forwarding():
         check("SOCKS5 隧道不转发客户端代理认证头",
               "Proxy-Authorization:" not in socks_wire and "client-secret" not in socks_wire,
               socks_wire)
+
+        # origin-form 请求经 HTTP 上游时，必须补全 absolute-form，并保留 Host 端口。
+        http_origin_target = _Target()
+        sr.get_upstream = lambda: ("127.0.0.1", 8080, "http")
+        sr.socket.create_connection = lambda addr, timeout=0: http_origin_target
+        h3 = sr.ProxyHandler.__new__(sr.ProxyHandler)
+        h3.headers = Message()
+        h3.headers["Host"] = "example.com:8080"
+        h3.path = "/upload?q=1"
+        h3.command = "GET"
+        h3.rfile = io.BytesIO(b"")
+        h3.client_address = ("127.0.0.1", 12347)
+        h3.connection = _Client()
+        h3.close_connection = False
+        h3._client_proc = lambda: "test.exe"
+        h3._plain_http()
+        origin_wire = http_origin_target.sent.decode("iso-8859-1", "ignore")
+        check("HTTP 上游将 origin-form 转为 absolute-form 并保留端口",
+              origin_wire.startswith("GET http://example.com:8080/upload?q=1 HTTP/1.1")
+              and "Host: example.com:8080" in origin_wire, origin_wire[:160])
     finally:
         (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
          sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream) = saved
