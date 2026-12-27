@@ -1003,11 +1003,26 @@ def test_smart_download():
     payload = b"SmartRoute-download-test-" * 45000        # ~1.2 MB
     saved_rules = json.loads(json.dumps(sr.RULES))
     old_eng = sr.RULES_ENGINE
+    old_require_https = sr._require_https_url
+
+    # 测试下载器的分段/回退逻辑使用本机 HTTP 服务；生产更新 URL 仍强制 HTTPS。
+    def _allow_loopback_http(url, label="更新地址"):
+        parsed = sr.urlparse(str(url or "").strip())
+        if (parsed.scheme.lower() == "http" and parsed.hostname
+                and not parsed.username and not parsed.password):
+            try:
+                if sr.ipaddress.ip_address(parsed.hostname).is_loopback:
+                    return parsed
+            except ValueError:
+                if parsed.hostname.lower() == "localhost":
+                    return parsed
+        return old_require_https(url, label)
 
     class _FakeEng:
         def decide(self, proc, host):
             return ("proxy", "x") if host.endswith("github.com") else ("direct", "x")
     try:
+        sr._require_https_url = _allow_loopback_http
         sr.RULES_ENGINE = _FakeEng()
         check("选路：海外域名 → 走代理", sr._route_for_url("https://github.com/a/b.exe") == "proxy")
         check("选路：国内域名 → 直连", sr._route_for_url("https://www.baidu.com/a.exe") == "direct")
@@ -1041,6 +1056,7 @@ def test_smart_download():
         sr.RULES.clear()
         sr.RULES.update(saved_rules)
         sr.RULES_ENGINE = old_eng
+        sr._require_https_url = old_require_https
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
