@@ -844,18 +844,18 @@ def test_upstream_auth():
                 self.closed = True
 
         # IPv6 字面量必须使用 SOCKS ATYP=IPv6，而不是作为域名发送。
-        ipv6_sock = _FakeSock([b"\\x05\\x00", b"\\x05\\x00\\x00\\x04",
-                               b"\\x00" * 16, b"\\x00\\x00"])
+        ipv6_sock = _FakeSock([b"\x05\x00", b"\x05\x00\x00\x04",
+                               b"\x00" * 16, b"\x00\x00"])
         sr._connect_upstream_socket = lambda *a, **k: ipv6_sock
         sr._upstream_auth = lambda up: ("", "")
         tunnel = sr._connect_upstream(("127.0.0.1", 1080, "socks"), "2001:db8::1", 443)
         tunnel.close()
         check("SOCKS5 IPv6 目标使用 ATYP=IPv6",
-              len(ipv6_sock.sent) >= 2 and ipv6_sock.sent[1].startswith(b"\\x05\\x01\\x00\\x04"),
+              len(ipv6_sock.sent) >= 2 and ipv6_sock.sent[1].startswith(b"\x05\x01\x00\x04"),
               repr(ipv6_sock.sent))
 
         # 上游拒绝认证方法时必须关闭已建立的 TCP socket。
-        failed_sock = _FakeSock([b"\\x05\\xff"])
+        failed_sock = _FakeSock([b"\x05\xff"])
         sr._connect_upstream_socket = lambda *a, **k: failed_sock
         failed = False
         try:
