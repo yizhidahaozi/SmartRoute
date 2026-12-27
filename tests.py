@@ -113,7 +113,14 @@ def test_pac():
     sr.RULES["core"] = {"enabled": False, "allow_fallback": False}
     pac = sr.build_pac().decode("utf-8")
     check("非严格模式带 DIRECT 兜底", "PROXY 127.0.0.1:8899; DIRECT" in pac)
+    check("内网 IP 判断先确认 IPv4 字面量", "if (isIPv4 && (isInNet(host" in pac)
     check("内网走 DIRECT", 'return "DIRECT"' in pac)
+    sr.RULES["dns"] = {"safe": True}
+    pac_safe = sr.build_pac().decode("utf-8")
+    check("安全 DNS 模式不绕过代理解析普通主机名",
+          "isPlainHostName(host)" not in pac_safe)
+    check("安全 DNS 模式仍仅对 IPv4 字面量执行内网判断",
+          "if (isIPv4 && (isInNet(host" in pac_safe)
     sr.RULES["core"] = {"enabled": True, "allow_fallback": False}
     pac = sr.build_pac().decode("utf-8")
     check("严格模式不给 DIRECT 兜底", "PROXY 127.0.0.1:8899;" not in pac)
