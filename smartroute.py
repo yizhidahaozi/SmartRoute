@@ -425,7 +425,9 @@ def _ensure_data(filename):
 _log_queue = queue.Queue()
 _disk_queue = queue.Queue()        # 待落盘的日志行，由后台线程批量写，不占转发线程
 _log_lock = threading.Lock()       # 保护 LOG_LINES
+_log_enqueue_lock = threading.Lock()  # 保证 flush barrier 与 log 入队顺序
 _log_file_lock = threading.Lock()  # 保护日志文件写入与滚动
+_LOG_FLUSH_MARKER = object()
 _log_writer = [None]
 LOG_LINES = []
 LOG_MAX_BYTES = 4 * 1024 * 1024   # 日志超过 4MB 滚动一次，只留上一份
@@ -457,18 +459,29 @@ def _log_writer_loop():
                 chunk.append(_disk_queue.get_nowait())
             except queue.Empty:
                 break
-        data = "\n".join(chunk) + "\n"
+        barriers = [item[1] for item in chunk
+                    if isinstance(item, tuple) and len(item) == 2
+                    and item[0] is _LOG_FLUSH_MARKER]
+        lines = [item for item in chunk
+                 if not (isinstance(item, tuple) and len(item) == 2
+                         and item[0] is _LOG_FLUSH_MARKER)]
         try:
-            with _log_file_lock:
-                LOG_DIR.mkdir(parents=True, exist_ok=True)
-                with open(LOG_PATH, "a", encoding="utf-8") as f:
-                    f.write(data)
-                _log_bytes[0] += len(data.encode("utf-8"))
-                if _log_bytes[0] > LOG_MAX_BYTES:
-                    _log_bytes[0] = 0
-                    _roll_log()
+            if lines:
+                data = "\n".join(lines) + "\n"
+                with _log_file_lock:
+                    LOG_DIR.mkdir(parents=True, exist_ok=True)
+                    with open(LOG_PATH, "a", encoding="utf-8") as f:
+                        f.write(data)
+                    _log_bytes[0] += len(data.encode("utf-8"))
+                    if _log_bytes[0] > LOG_MAX_BYTES:
+                        _log_bytes[0] = 0
+                        _roll_log()
         except Exception:
             pass
+        finally:
+            # barrier 只会在它之前入队的日志写入尝试结束后释放。
+            for event in barriers:
+                event.set()
 
 
 def _ensure_log_writer():
@@ -481,14 +494,12 @@ def _ensure_log_writer():
 
 
 def flush_log_disk(timeout=1.0):
-    """尽量把排队中的日志写完（清空日志 / 恢复出厂 / 退出前用）"""
-    end = time.time() + timeout
-    while time.time() < end:
-        if _disk_queue.empty():
-            time.sleep(0.06)
-            if _disk_queue.empty():
-                return
-        time.sleep(0.02)
+    """等待 barrier 前的日志完成落盘尝试；超时返回 False。"""
+    _ensure_log_writer()
+    event = threading.Event()
+    with _log_enqueue_lock:
+        _disk_queue.put((_LOG_FLUSH_MARKER, event))
+    return event.wait(max(0.0, float(timeout)))
 
 
 def log(msg, level="信息"):
@@ -498,8 +509,9 @@ def log(msg, level="信息"):
         if len(LOG_LINES) > 3000:
             del LOG_LINES[:-1500]
     _ensure_log_writer()
-    _disk_queue.put(line)
-    _log_queue.put(line)
+    with _log_enqueue_lock:
+        _disk_queue.put(line)
+        _log_queue.put(line)
 
 
 def _prune_backups(keep=15):
