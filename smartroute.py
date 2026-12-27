@@ -3184,10 +3184,10 @@ AUTOSTART_NAME = "SmartRoute"
 
 
 def _autostart_cmd():
-    """写进注册表后 Windows 登录时执行的命令行"""
+    """写进注册表后 Windows 登录时以托盘模式启动，不打扰桌面。"""
     if getattr(sys, "frozen", False):
-        return '"%s"' % sys.executable
-    return '"%s" "%s"' % (sys.executable, str(Path(__file__).resolve()))
+        return '"%s" --tray' % sys.executable
+    return '"%s" "%s" --tray' % (sys.executable, str(Path(__file__).resolve()))
 
 
 def autostart_enabled():
@@ -7029,6 +7029,8 @@ def main():
     start_proxy_guard()
 
     root = build_gui({})
+    if "--tray" in sys.argv[1:]:
+        root.withdraw()
     root.mainloop()
 
 
