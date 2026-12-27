@@ -1302,6 +1302,7 @@ def scan_upstream(quick=False):
     if last_port and int(last_port) not in ports:
         ports.insert(0, int(last_port))
     found = None
+    found_list = []
     try:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         tasks = []
@@ -1312,12 +1313,35 @@ def scan_upstream(quick=False):
                         continue  # 别把自己的端口当上游
                     tasks.append(pool.submit(_probe, h, p))
             for fut in as_completed(tasks):
-                r = fut.result()
-                if r:
-                    found = r
-                    break
-    except Exception:
-        pass
+                try:
+                    candidate = fut.result()
+                except Exception:
+                    candidate = None
+                if candidate and not any(
+                        x[0] == candidate[0] and int(x[1]) == int(candidate[1])
+                        for x in found_list):
+                    found_list.append(candidate)
+        found_list.sort(key=lambda x: (0 if x[0] == last and int(x[1]) == int(last_port or 0) else 1,
+                                       str(x[0]), int(x[1])))
+        found = found_list[0] if found_list else None
+        if found_list:
+            u = up_cfg()
+            existing = upstream_profiles()
+            known = {p["id"] for p in existing}
+            for host, port, proto in found_list:
+                pid = _upstream_profile_id(host, port, proto)
+                if pid not in known:
+                    existing.append({
+                        "id": pid, "name": "%s:%d (%s)" % (host, port, proto.upper()),
+                        "host": host, "port": int(port), "proto": proto,
+                        "auth_user": "", "auth_pass": "",
+                    })
+                    known.add(pid)
+            u["profiles"] = existing[:100]
+            save_rules_quiet()
+            log("局域网扫描发现 %d 个上游代理，可在上游列表中手动选择" % len(found_list), "自动")
+    except Exception as e:
+        log("扫描上游代理时发生错误：%s" % e, "警告")
     if found:
         # 同一个上游 60 秒内重复发现就不刷日志了（启动会连扫好几次）
         same = (STATE.get("last_good") == found[0]
