@@ -306,6 +306,30 @@ def test_doh_fail_closed_direct():
         sr.socket.create_connection = saved_create
 
 
+def test_core_match_full_node_identity():
+    print("== 内核节点身份完整比较 ==")
+    import tempfile
+    saved_dir, saved_running, saved_builder = sr.CORE_DIR, sr.core_running, sr.build_xray_config
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            sr.CORE_DIR = Path(tmp)
+            sr.core_running = lambda: True
+            sr.build_xray_config = lambda node, hp, sp: {
+                "outbounds": [{"tag": "proxy", "settings": {"id": node.get("id")}}],
+            }
+            cfg = {"inbounds": [
+                {"tag": "http-in", "port": 8899},
+                {"tag": "socks-in", "port": 1080}],
+                "outbounds": [{"tag": "proxy", "settings": {"id": "uuid-old"}}]}
+            (sr.CORE_DIR / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            check("相同地址端口但凭据不同不能命中运行态缓存",
+                  sr._core_matches({"host": "same.example", "port": 443, "id": "uuid-new"}) is False)
+            check("完整出口配置相同才复用运行中的内核",
+                  sr._core_matches({"host": "same.example", "port": 443, "id": "uuid-old"}) is True)
+    finally:
+        sr.CORE_DIR, sr.core_running, sr.build_xray_config = saved_dir, saved_running, saved_builder
+
+
 def test_node_switch_rollback_and_stale_upstream():
     print("== 节点回滚与失效上游清理 ==")
     names = ("core_cfg", "pool_nodes", "_precheck_nodes", "_current_key",
@@ -751,6 +775,7 @@ if __name__ == "__main__":
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,
                test_node_switch_rollback_and_stale_upstream,
+               test_core_match_full_node_identity,
                test_upstream_auth,
                test_guard_health_helpers, test_lang, test_smart_download):
         fn()
