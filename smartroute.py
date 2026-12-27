@@ -1251,6 +1251,14 @@ def scan_upstream(quick=False):
         if not same:
             log("已自动发现上游：%s:%d（%s）" % (found[0], found[1], found[2]), "自动")
     else:
+        # 旧的 last_good 已经在完整扫描中失效，不能继续作为「可信历史值」使用。
+        if STATE.get("last_good"):
+            STATE["last_good"] = None
+            STATE["port"] = None
+            STATE["mode"] = None
+            STATE["ts"] = 0
+            save_state(STATE)
+            log("上次记录的上游已失效，已清除缓存地址", "警告")
         log("未发现可用上游代理，境外网站将暂时直连", "警告")
     return found
 
@@ -2267,7 +2275,11 @@ def switch_node(reason="", manual_index=None):
         log("预检：%d 个节点里 %d 个服务器连不上，已跳过" % (len(cand), len(cand) - len(quick)),
             "自动")
     test_order = quick or cand
-    orig_node, orig_idx = c.get("node"), int(c.get("pool_idx") or 0)
+    orig_node = dict(c.get("node") or {})
+    orig_idx = int(c.get("pool_idx") or 0)
+    orig_sub_url, orig_link = c.get("sub_url"), c.get("link")
+    # 仅当切换前内核正在运行，失败回滚时才重新拉起旧节点。
+    was_running = core_running()
     for i in test_order:
         node = pool[i]
         if manual_index is None and _current_key() == (node.get("host"), int(node.get("port") or 0)):
@@ -2287,11 +2299,25 @@ def switch_node(reason="", manual_index=None):
     # 一个都连不上：先翻历史里的其它订阅试试，还不行就退回原配置
     if manual_index is None and _fallback_subscriptions():
         return True
-    c["node"] = orig_node or {}
+    c["node"] = orig_node
     c["pool_idx"] = orig_idx
+    c["sub_url"] = orig_sub_url
+    c["link"] = orig_link
     save_rules_quiet()
+    if was_running and orig_node.get("host"):
+        if start_core(orig_node):
+            restored, restore_msg = test_core()
+            if restored:
+                log("候选节点均失败，已恢复原节点并重新验证通过", "警告")
+            else:
+                stop_core()
+                log("候选节点均失败；原节点重启后仍不可用：%s" % restore_msg, "错误")
+        else:
+            log("候选节点均失败；原节点重启失败：%s" % CORE_ERR, "错误")
+    else:
+        stop_core()
     notify_ui()
-    log("节点池里没有一个能连上，备用订阅也没成功。建议换订阅或检查网络（已退回原节点设置）", "错误")
+    log("节点池里没有一个能连上，备用订阅也没成功。已恢复原节点配置", "错误")
     return False
 
 
