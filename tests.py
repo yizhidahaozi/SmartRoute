@@ -214,6 +214,23 @@ def test_doh():
     nx = struct.pack(">HHHHHH", 0, 0x8183, 1, 0, 0, 0) + q[12:]
     check("_doh_parse NXDOMAIN 返回 None", sr._doh_parse(nx, 1) is None)
 
+    # 直连 DoH 服务器若使用域名，会触发系统 DNS；安全模式必须拒绝该配置。
+    old_exchange, old_fail = sr._doh_exchange, sr._DOH_FAIL[0]
+    doh_calls = []
+    try:
+        sr._DOH_FAIL[0] = 0
+        sr._doh_exchange = lambda host, qtype, cfg, timeout=3.5: (doh_calls.append(host) or "1.2.3.4")
+        no_proxy = sr._doh_resolve("target.example", {
+            "server": "https://resolver.example/dns-query", "via_proxy": False})
+        check("直连 DoH 不允许系统 DNS 解析 DoH 服务器域名",
+              no_proxy is None and not doh_calls, str(doh_calls))
+        via_proxy = sr._doh_resolve("target.example", {
+            "server": "https://resolver.example/dns-query", "via_proxy": True})
+        check("经本地代理访问域名型 DoH 服务器仍可工作",
+              via_proxy == "1.2.3.4" and doh_calls == ["target.example"], str(doh_calls))
+    finally:
+        sr._doh_exchange, sr._DOH_FAIL[0] = old_exchange, old_fail
+
     eng = sr.RuleEngine({"process_rules": {}, "domain_rules": [], "dns": {"safe": True}})
     orig = sr._doh_resolve
     called = []
