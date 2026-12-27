@@ -1762,40 +1762,19 @@ def _proc_exe_path(pid):
 
 
 def reap_stale_core():
-    """清理本目录下所有 xray 残留。
-    程序被强杀（任务管理器 / 崩溃）时旧内核会变孤儿，而两个内核读的是同一份
-    config.json：新的被迫顺延到 20810，旧的还占着 20809 在旧配置上乱跑。
-    只清 core.pid 里那一个不够，必须按可执行文件路径全扫一遍。
-    只认本程序目录里的 xray，绝不碰别人的 v2rayN。"""
-    killed = []
-    try:
-        me = os.getpid()
-        for name, pid in list_processes():
-            if str(name).lower() != "xray.exe" or int(pid) == me:
-                continue
-            exe = _proc_exe_path(pid)
-            if not exe:
-                continue
-            try:
-                parent = Path(exe).parent.resolve()
-            except Exception:
-                continue
-            if parent in (BASE.resolve(), CORE_DIR.resolve()):
-                killed.append(int(pid))
-    except Exception:
-        pass
-    for pid in killed:
-        try:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                           capture_output=True, creationflags=CREATE_NO_WINDOW)
-            log("已清理残留内核进程（PID %d）" % pid, "自动")
-        except Exception:
-            pass
+    """清理失效 PID 标记；不按进程名或可执行文件路径批量终止进程。
+
+    core.pid 只记录 PID，无法证明该 PID 仍是本程序创建的进程（可能已被系统
+    回收并复用）。为避免误杀用户手动启动的 Xray 或同目录其它实例，孤儿进程
+    不在这里强制结束；端口探测会为新内核选择可用端口。
+    """
     pid_file = CORE_DIR / "core.pid"
     try:
         pid_file.unlink()
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        log("清理旧内核 PID 标记失败：%s" % e, "警告")
 
 
 def _b64d(s):
