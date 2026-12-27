@@ -151,6 +151,11 @@ def test_subscription():
     check("同凭据重复节点去重、不同密码节点保留",
           len(nodes) == 2 and {x.get("pass") for x in nodes} == {"pass123", "pass456"})
     check("Clash YAML 不误当分享链接", sr.parse_subscription("proxies:\n  - name: a") == [])
+    secret_url = "https://user:secret@sub.example.com/path/token?key=private"
+    check("订阅日志标签不包含账号、路径 token 或查询参数",
+          sr._sub_name(secret_url) == "sub.example.com")
+    check("无效订阅 URL 不回退输出原始敏感字符串",
+          sr._sub_name("https:///private-token") == "未知订阅")
 
 
 def test_helpers():
