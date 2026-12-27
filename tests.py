@@ -786,6 +786,33 @@ def test_plain_http_upstream_forwarding():
          sr.RULES_ENGINE, sr.socket.create_connection, sr._connect_upstream) = saved
 
 
+def test_upstream_profile_tunnel_check():
+    print("== 上游真实隧道验证逻辑 ==")
+    original = sr._connect_upstream
+    calls = []
+    class FakeSocket:
+        def close(self):
+            pass
+    try:
+        def fake_connect(up, host, port, auth_override=None):
+            calls.append((up, host, port, auth_override))
+            return FakeSocket()
+        sr._connect_upstream = fake_connect
+        profile = {"host": "192.168.1.30", "port": 7890, "proto": "http",
+                   "auth_user": "tester", "auth_pass": "secret"}
+        ok, elapsed, detail = sr.test_upstream_profile(profile)
+        check("隧道验证使用所选代理独立认证信息",
+              ok and calls[-1][3] == ("tester", "secret"), str(calls))
+        check("隧道验证连接目标为 HTTPS CONNECT 目标",
+              calls[-1][1:] == ("1.1.1.1", 443, ("tester", "secret")), str(calls))
+        def fail_connect(up, host, port, auth_override=None):
+            raise RuntimeError("认证失败")
+        sr._connect_upstream = fail_connect
+        ok, elapsed, detail = sr.test_upstream_profile(profile)
+        check("隧道验证失败时返回明确原因", not ok and "认证失败" in detail, detail)
+    finally:
+        sr._connect_upstream = original
+
 def test_upstream_profiles():
     print("== 多上游代理配置与手动选择 ==")
     saved_rules = json.loads(json.dumps(sr.RULES))
@@ -1163,7 +1190,7 @@ if __name__ == "__main__":
                test_atomic_rules_save,
                test_node_switch_rollback_and_stale_upstream,
                test_core_match_full_node_identity,
-               test_upstream_profiles, test_upstream_auth,
+               test_upstream_profile_tunnel_check, test_upstream_profiles, test_upstream_auth,
                test_guard_health_helpers, test_proxy_recovery_helpers, test_lang, test_smart_download):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
