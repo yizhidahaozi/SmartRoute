@@ -224,6 +224,52 @@ def test_doh():
     check("默认不走 DoH", not (eng2.raw.get("dns") or {}).get("safe"))
 
 
+def test_doh_fail_closed_direct():
+    print("== 安全 DNS 失败关闭与直连 IP ==")
+    saved_engine = sr.RULES_ENGINE
+    saved_rules = json.loads(json.dumps(sr.RULES))
+    saved_doh = sr._doh_resolve
+    saved_getaddrinfo = sr.socket.getaddrinfo
+    saved_create = sr.socket.create_connection
+    calls = []
+    try:
+        sr._doh_resolve = lambda host, cfg=None, timeout=3.5: None
+        sr.socket.getaddrinfo = lambda *a, **kw: (calls.append(("system_dns", a)) or [])
+        eng = sr.RuleEngine({"process_rules": {}, "domain_rules": [],
+                             "dns": {"safe": True}})
+        check("DoH 失败时不调用系统 DNS",
+              eng.resolve("fail-closed.example") is None and not calls, str(calls))
+
+        sr.RULES["dns"] = {"safe": True}
+        sr.RULES_ENGINE = type("_DohEngine", (), {
+            "resolve": lambda self, host: "203.0.113.9"
+        })()
+        sr.socket.create_connection = lambda addr, timeout=0: (calls.append(("connect", addr)) or "socket")
+        result = sr._connect_direct("direct.example", 443)
+        check("安全 DNS 直连使用 DoH 返回的 IP",
+              result == "socket" and calls[-1] == ("connect", ("203.0.113.9", 443)),
+              str(calls))
+
+        calls.clear()
+        sr.RULES_ENGINE = type("_FailEngine", (), {
+            "resolve": lambda self, host: None
+        })()
+        raised = False
+        try:
+            sr._connect_direct("unresolved.example", 443)
+        except RuntimeError:
+            raised = True
+        check("安全 DNS 解析失败时阻断直连",
+              raised and not calls, str(calls))
+    finally:
+        sr.RULES_ENGINE = saved_engine
+        sr.RULES.clear()
+        sr.RULES.update(saved_rules)
+        sr._doh_resolve = saved_doh
+        sr.socket.getaddrinfo = saved_getaddrinfo
+        sr.socket.create_connection = saved_create
+
+
 def test_update():
     print("== 在线更新：只检查、提示，不自动安装 ==")
     check("版本号比较", sr._ver_tuple("2.10") > sr._ver_tuple("2.2")
@@ -601,7 +647,8 @@ def test_smart_download():
 if __name__ == "__main__":
     for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
-               test_doh, test_update, test_import_export, test_plain_http_upstream_forwarding,
+               test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
+               test_plain_http_upstream_forwarding,
                test_upstream_auth,
                test_guard_health_helpers, test_lang, test_smart_download):
         fn()
