@@ -309,6 +309,68 @@ def test_import_export():
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
+def test_plain_http_upstream_forwarding():
+    print("== HTTP 请求经上游转发 ==")
+    import io
+    from email.message import Message
+
+    class _Target:
+        def __init__(self):
+            self.sent = b""
+            self.reads = [b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK", b""]
+        def sendall(self, data):
+            self.sent += data
+        def recv(self, n):
+            return self.reads.pop(0) if self.reads else b""
+        def close(self):
+            pass
+
+    class _Client:
+        def __init__(self):
+            self.sent = b""
+        def sendall(self, data):
+            self.sent += data
+
+    saved = (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
+             sr.RULES_ENGINE, sr.socket.create_connection)
+    try:
+        target = _Target()
+        calls = []
+        sr.get_upstream = lambda: ("127.0.0.1", 8080, "http")
+        sr.leak_blocked = lambda: False
+        sr._upstream_auth = lambda up: ("alice", "secret")
+        sr.RULES_ENGINE = type("_Eng", (), {"decide": lambda self, p, h: ("proxy", "test")})()
+        sr.socket.create_connection = lambda addr, timeout=0: (calls.append((addr, timeout)) or target)
+
+        h = sr.ProxyHandler.__new__(sr.ProxyHandler)
+        h.headers = Message()
+        h.headers["Host"] = "example.com"
+        h.headers["Content-Length"] = "7"
+        h.headers["Proxy-Authorization"] = "Basic client-secret"
+        h.headers["X-Test"] = "yes"
+        h.path = "http://example.com/upload?q=1"
+        h.command = "POST"
+        h.rfile = io.BytesIO(b"payload")
+        h.client_address = ("127.0.0.1", 12345)
+        h.connection = _Client()
+        h.close_connection = False
+        h._client_proc = lambda: "test.exe"
+        h._plain_http()
+        wire = target.sent.decode("iso-8859-1", "ignore")
+        check("HTTP 上游收到 absolute-form 请求目标",
+              wire.startswith("POST http://example.com/upload?q=1 HTTP/1.1"), wire[:100])
+        check("HTTP 上游添加配置的 Basic 认证",
+              "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0" in wire, wire)
+        check("客户端 Proxy-Authorization 不泄漏",
+              wire.count("Proxy-Authorization:") == 1 and "client-secret" not in wire, wire)
+        check("HTTP 上游连接的是代理端点",
+              calls and calls[0][0] == ("127.0.0.1", 8080), str(calls))
+        check("HTTP 上游请求体完整转发", wire.endswith("payload"), repr(wire[-20:]))
+    finally:
+        (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
+         sr.RULES_ENGINE, sr.socket.create_connection) = saved
+
+
 def test_upstream_auth():
     print("== 上游代理认证 ==")
     saved = json.loads(json.dumps(sr.RULES))
@@ -516,7 +578,8 @@ def test_smart_download():
 if __name__ == "__main__":
     for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
-               test_doh, test_update, test_import_export, test_upstream_auth,
+               test_doh, test_update, test_import_export, test_plain_http_upstream_forwarding,
+               test_upstream_auth,
                test_guard_health_helpers, test_lang, test_smart_download):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
