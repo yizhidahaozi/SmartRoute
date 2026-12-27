@@ -3853,6 +3853,63 @@ def start_socks5():
     return 0
 
 
+def _read_exact_stream(stream, length):
+    """从 HTTP 请求流读取指定字节数；提前 EOF 视为请求体截断。"""
+    chunks = []
+    remaining = int(length)
+    while remaining:
+        part = stream.read(min(65536, remaining))
+        if not part:
+            raise ValueError("HTTP 请求体提前结束")
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
+def _read_http_request_body(stream, headers):
+    """读取并保留 HTTP 请求体 framing，支持 Content-Length / chunked。"""
+    transfer = str(headers.get("Transfer-Encoding") or "").strip().lower()
+    if transfer:
+        codings = [x.strip() for x in transfer.split(",") if x.strip()]
+        if codings != ["chunked"]:
+            raise ValueError("不支持的 Transfer-Encoding")
+        chunks = []
+        while True:
+            line = stream.readline(8193)
+            if not line or len(line) > 8192 or not line.endswith(b"\r\n"):
+                raise ValueError("无效的 chunk size 行")
+            chunks.append(line)
+            size_text = line[:-2].split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except Exception:
+                raise ValueError("无效的 chunk size")
+            if size < 0:
+                raise ValueError("无效的 chunk size")
+            if size:
+                data = _read_exact_stream(stream, size + 2)
+                if not data.endswith(b"\r\n"):
+                    raise ValueError("chunk 数据缺少 CRLF")
+                chunks.append(data)
+                continue
+            # 末尾 trailers 逐行保留，空行结束请求体。
+            while True:
+                trailer = stream.readline(8193)
+                if not trailer or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                    raise ValueError("无效的 chunk trailer")
+                chunks.append(trailer)
+                if trailer == b"\r\n":
+                    return b"".join(chunks)
+    length_text = str(headers.get("Content-Length") or "0").strip()
+    try:
+        length = int(length_text)
+    except Exception:
+        raise ValueError("无效的 Content-Length")
+    if length < 0:
+        raise ValueError("无效的 Content-Length")
+    return _read_exact_stream(stream, length) if length else b""
+
+
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SmartRoute/2.0"
@@ -3926,8 +3983,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _plain_http(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
+        try:
+            body = _read_http_request_body(self.rfile, self.headers)
+        except Exception as e:
+            self._deny(400, str(e))
+            self.close_connection = True
+            return
+        is_chunked = str(self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
         raw_url = self.path
         parsed = urlparse(raw_url)
         host = parsed.hostname or self.headers.get("Host", "").split(":")[0]
@@ -3977,7 +4039,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     lines.append("%s: %s" % (k, v))
             if proxy_auth:
                 lines.append(proxy_auth)
-            if body:
+            if body and not is_chunked:
                 lines.append("Content-Length: %d" % len(body))
             lines.append("Connection: close")
             payload = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1", "ignore") + body
