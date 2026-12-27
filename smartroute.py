@@ -4042,8 +4042,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
         is_chunked = str(self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
         raw_url = self.path
         parsed = urlparse(raw_url)
-        host = parsed.hostname or self.headers.get("Host", "").split(":")[0]
-        port = parsed.port or 80
+        if parsed.hostname:
+            host, port = parsed.hostname, parsed.port or 80
+        else:
+            host, port = _parse_host_port(self.headers.get("Host", ""), 80)
+        try:
+            host_ip = ipaddress.ip_address(host)
+            authority_host = "[%s]" % host if host_ip.version == 6 else host
+        except ValueError:
+            authority_host = host
+        authority = authority_host + ((":%d" % port) if port != 80 else "")
         proc = self._client_proc()
         action, reason = RULES_ENGINE.decide(proc, host)
         STATS["total"] += 1
@@ -4070,7 +4078,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             elif use_up:
                 # 普通 HTTP 代理使用 absolute-form；不能对其发送 CONNECT 隧道。
                 target = _connect_upstream_socket(up, timeout=4)
-                req_target = raw_url
+                req_target = (raw_url if parsed.scheme and parsed.netloc else
+                              "http://%s%s" % (authority, (parsed.path or "/")
+                                               + (("?" + parsed.query) if parsed.query else "")))
                 user, pw = _upstream_auth(up)
                 proxy_auth = _http_auth_line(user, pw) if user else None
             else:
@@ -4079,7 +4089,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 proxy_auth = None
             lines = [
                 "%s %s HTTP/1.1" % (self.command, req_target),
-                "Host: %s:%d" % (host, port),
+                "Host: %s" % authority,
             ]
             # 客户端发来的 Proxy-Authorization 属于本地代理认证域，绝不能泄漏给上游/源站。
             skip = {"host", "proxy-connection", "proxy-authorization", "proxy-authenticate",
