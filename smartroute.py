@@ -3461,13 +3461,13 @@ def _open_in_explorer(path):
 
 
 def smart_download(url, dest_path, progress=None, parts=4):
-    _require_https_url(url, "更新包下载地址")
     """智能加速下载（更新包用）：
       - 选路：按分流规则决定先直连还是先走本机引擎；一条不通自动换另一条
       - 加速：服务器支持 Range 且文件 ≥512KB 时，多连接分段并发下载（最多 4 段）
       - 先写 .part，完整后才改名；失败不破坏已有文件
     progress(done, total, route, nparts) 在后台线程里回调。
     返回 {ok, path, bytes, seconds, speed, route, parts, err}"""
+    _require_https_url(url, "更新包下载地址")
     dest = Path(dest_path)
     tmp = dest.with_name(dest.name + ".part")
     t0 = time.time()
