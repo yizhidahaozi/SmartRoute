@@ -366,6 +366,29 @@ def test_plain_http_upstream_forwarding():
         check("HTTP 上游连接的是代理端点",
               calls and calls[0][0] == ("127.0.0.1", 8080), str(calls))
         check("HTTP 上游请求体完整转发", wire.endswith("payload"), repr(wire[-20:]))
+
+        # SOCKS5 上游应先建立目标隧道，再发送 origin-form 请求。
+        socks_target = _Target()
+        sr.get_upstream = lambda: ("127.0.0.1", 1080, "socks")
+        sr._connect_upstream = lambda up, host, port: socks_target
+        h2 = sr.ProxyHandler.__new__(sr.ProxyHandler)
+        h2.headers = Message()
+        h2.headers["Host"] = "example.com"
+        h2.headers["Proxy-Authorization"] = "Basic client-secret"
+        h2.path = "http://example.com/upload?q=1"
+        h2.command = "GET"
+        h2.rfile = io.BytesIO(b"")
+        h2.client_address = ("127.0.0.1", 12346)
+        h2.connection = _Client()
+        h2.close_connection = False
+        h2._client_proc = lambda: "test.exe"
+        h2._plain_http()
+        socks_wire = socks_target.sent.decode("iso-8859-1", "ignore")
+        check("SOCKS5 上游使用 origin-form 请求目标",
+              socks_wire.startswith("GET /upload?q=1 HTTP/1.1"), socks_wire[:100])
+        check("SOCKS5 隧道不转发客户端代理认证头",
+              "Proxy-Authorization:" not in socks_wire and "client-secret" not in socks_wire,
+              socks_wire)
     finally:
         (sr.get_upstream, sr.leak_blocked, sr._upstream_auth,
          sr.RULES_ENGINE, sr.socket.create_connection) = saved
