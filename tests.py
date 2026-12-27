@@ -265,10 +265,22 @@ def test_doh_fail_closed_direct():
               eng.resolve("fail-closed.example") is None and not calls, str(calls))
 
         sr.RULES["dns"] = {"safe": True}
+        sr.socket.create_connection = lambda addr, timeout=0: (calls.append(("connect", addr)) or "socket")
+        raised = False
+        try:
+            sr._connect_upstream_socket(("proxy.example", 8080))
+        except RuntimeError:
+            raised = True
+        check("安全 DNS 模式阻断域名型上游端点的系统 DNS",
+              raised and not any(x[0] == "connect" for x in calls), str(calls))
+        sr._connect_upstream_socket(("localhost", 8080))
+        check("安全 DNS 模式允许 localhost 并映射到回环 IP",
+              calls[-1] == ("connect", ("127.0.0.1", 8080)), str(calls))
+        calls.clear()
+
         sr.RULES_ENGINE = type("_DohEngine", (), {
             "resolve": lambda self, host: "203.0.113.9"
         })()
-        sr.socket.create_connection = lambda addr, timeout=0: (calls.append(("connect", addr)) or "socket")
         result = sr._connect_direct("direct.example", 443)
         check("安全 DNS 直连使用 DoH 返回的 IP",
               result == "socket" and calls[-1] == ("connect", ("203.0.113.9", 443)),
