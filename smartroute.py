@@ -7114,7 +7114,7 @@ def main():
         print("SmartRoute 已在运行，本次启动已取消。")
         return False
 
-        _ensure_data("rules.json")
+    _ensure_data("rules.json")
     _ensure_data("china_ip_list.txt")
     _migrate_legacy_assets()
     _migrate_legacy_logs()
