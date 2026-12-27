@@ -1790,7 +1790,8 @@ def upstream_text():
     up = get_upstream()
     if up:
         kind = {"http": L("HTTP 代理"), "socks": L("SOCKS 代理")}.get(str(up[2]).lower(), up[2])
-        extra = L("手动固定") if u.get("mode") == "manual" else L("自动扫描")
+        extra = (L("手动固定") if u.get("mode") == "manual" else
+                 L("手动选择") if u.get("mode") == "profile" else L("自动扫描"))
         return L("%s:%s（%s · %s）") % (up[0], up[1], kind, extra)
     return (L("未发现可用上游（已拦截，不会直连）") if leak_blocked()
             else L("未发现可用上游，境外网站暂时直连"))
@@ -7028,7 +7029,8 @@ def build_gui(config):
 
     def auto_upstream():
         u = up_cfg()
-        u.update({"mode": "auto", "host": "auto", "http_port": 0})
+        u.update({"mode": "auto", "host": "auto", "http_port": 0,
+                  "selected_profile": ""})
         up_en_var.set(bool(u.get("enabled", True)))
         save_rules()
         STATE.pop("last_good", None)
