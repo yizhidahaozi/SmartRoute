@@ -780,6 +780,7 @@ def test_upstream_auth():
           and socks_out["settings"]["servers"][0]["users"] == [{"user": "bob", "pass": "pw"}],
           str(socks_out))
     saved = json.loads(json.dumps(sr.RULES))
+    saved_auth_helpers = (sr._connect_upstream_socket, sr._upstream_auth)
     try:
         sr.RULES["core"] = {"enabled": False}
         sr.RULES["upstream"] = {"enabled": True, "auth_user": "bob", "auth_pass": "s3cret"}
@@ -824,7 +825,46 @@ def test_upstream_auth():
               and got.get("auth") == b"\x01\x03bob\x06s3cret" and got.get("ok"), str(got))
         check("SOCKS CONNECT 响应后的首批隧道数据不丢失",
               got.get("early_data") == b"HELLO", repr(got.get("early_data")))
+
+        class _FakeSock:
+            def __init__(self, reads):
+                self.reads = list(reads)
+                self.sent = []
+                self.closed = False
+            def settimeout(self, value):
+                pass
+            def sendall(self, data):
+                self.sent.append(data)
+            def recv(self, n):
+                if not self.reads:
+                    return b""
+                data = self.reads.pop(0)
+                return data[:n]
+            def close(self):
+                self.closed = True
+
+        # IPv6 字面量必须使用 SOCKS ATYP=IPv6，而不是作为域名发送。
+        ipv6_sock = _FakeSock([b"\\x05\\x00", b"\\x05\\x00\\x00\\x04",
+                               b"\\x00" * 16, b"\\x00\\x00"])
+        sr._connect_upstream_socket = lambda *a, **k: ipv6_sock
+        sr._upstream_auth = lambda up: ("", "")
+        tunnel = sr._connect_upstream(("127.0.0.1", 1080, "socks"), "2001:db8::1", 443)
+        tunnel.close()
+        check("SOCKS5 IPv6 目标使用 ATYP=IPv6",
+              len(ipv6_sock.sent) >= 2 and ipv6_sock.sent[1].startswith(b"\\x05\\x01\\x00\\x04"),
+              repr(ipv6_sock.sent))
+
+        # 上游拒绝认证方法时必须关闭已建立的 TCP socket。
+        failed_sock = _FakeSock([b"\\x05\\xff"])
+        sr._connect_upstream_socket = lambda *a, **k: failed_sock
+        failed = False
+        try:
+            sr._connect_upstream(("127.0.0.1", 1080, "socks"), "example.com", 443)
+        except RuntimeError:
+            failed = True
+        check("SOCKS 握手失败会关闭 socket", failed and failed_sock.closed)
     finally:
+        sr._connect_upstream_socket, sr._upstream_auth = saved_auth_helpers
         sr.RULES.clear()
         sr.RULES.update(saved)
 
