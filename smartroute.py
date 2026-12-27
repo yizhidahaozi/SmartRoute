@@ -4040,6 +4040,9 @@ def _read_http_request_body(stream, headers):
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SmartRoute/2.0"
+    # CONNECT 切换为原始 TCP 隧道后不能丢掉 rfile 预读的 TLS 首包。
+    # 禁用缓冲读取，避免请求头与 ClientHello 同包到达时被 makefile 预取。
+    rbufsize = 0
 
     def log_message(self, *args):
         pass
