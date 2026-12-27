@@ -365,6 +365,7 @@ IPLIST_PATH = BASE / "china_ip_list.txt"
 LOG_DIR = BASE / "日志"                 # 日志统一放这里：router.log / .old / 清空时的快照
 LOG_PATH = LOG_DIR / "router.log"
 STATE_PATH = BASE / "smartroute_state.json"
+PROXY_BACKUP_PATH = BASE / ".smartroute_proxy_backup.json"
 BACKUP_DIR = BASE / "备份"              # 只放配置快照 rules_*.json
 ICON_NAME = "smartroute.ico"
 INSTANCE_LOCK_PATH = BASE / ".smartroute.lock"
@@ -791,34 +792,37 @@ if IS_WIN:
         return False
 
     def set_system_proxy(url, static_proxy=None):
-        """接管系统代理：完整读取原值后写入；任一步失败都回滚并向调用方报告失败。"""
-        old = dict((k, None) for k in PROXY_KEYS)
+        """先持久化原代理快照，再接管；快照写入失败时绝不修改注册表。"""
         if not IS_WIN:
-            return old
+            return dict((k, None) for k in PROXY_KEYS)
         port = globals().get("PROXY_PORT", 8899)
         if static_proxy is None:
             static_proxy = "127.0.0.1:%d" % port
+        old = _load_proxy_snapshot()
         key = None
         try:
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
                 0, winreg.KEY_ALL_ACCESS
             )
-            for name in PROXY_KEYS:
-                try:
-                    v = winreg.QueryValueEx(key, name)[0]
-                except FileNotFoundError:
-                    continue
-                old[name] = None if _own_value(name, v, port) else v
+            if old is None:
+                old = {}
+                for name in PROXY_KEYS:
+                    try:
+                        old[name] = winreg.QueryValueEx(key, name)[0]
+                    except FileNotFoundError:
+                        old[name] = None
+                # 持久化必须发生在任何注册表写入之前。
+                _save_proxy_snapshot(old)
             winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, url)
             winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, static_proxy)
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, BYPASS)
             winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
             winreg.CloseKey(key)
             key = None
-            wininet.InternetSetOptionW(None, 39, None, 0)  # SETTINGS_CHANGED
-            wininet.InternetSetOptionW(None, 37, None, 0)  # REFRESH
+            wininet.InternetSetOptionW(None, 39, None, 0)
+            wininet.InternetSetOptionW(None, 37, None, 0)
             return old
         except Exception as e:
             if key is not None:
@@ -826,7 +830,7 @@ if IS_WIN:
                     winreg.CloseKey(key)
                 except Exception:
                     pass
-            # 部分注册表写入成功时也必须恢复快照，不能留下半接管状态。
+                key = None
             try:
                 restore_system_proxy(old)
             except Exception as rollback_error:
@@ -835,54 +839,63 @@ if IS_WIN:
             raise RuntimeError("设置系统代理失败：%s" % e)
 
     def restore_system_proxy(old):
-        if not IS_WIN or not old:
-            return
+        """仅恢复仍保持 SmartRoute 接管值的注册表项，避免覆盖用户后来修改的项目。"""
+        if not IS_WIN:
+            return True
+        if not old:
+            old = _load_proxy_snapshot()
+        if not old:
+            return True
         port = globals().get("PROXY_PORT", 8899)
-        old = dict((k, old.get(k)) for k in PROXY_KEYS)
-        for name in PROXY_KEYS:
-            if _own_value(name, old[name], port):
-                old[name] = None
+        key = None
         try:
+            current = {}
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
                 0, winreg.KEY_ALL_ACCESS
             )
-            if old["AutoConfigURL"] is None:
+            for name in PROXY_KEYS:
                 try:
-                    winreg.DeleteValue(key, "AutoConfigURL")
-                except Exception:
-                    pass
-            else:
-                winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, old["AutoConfigURL"])
-            if old["ProxyServer"] is None:
-                try:
-                    winreg.DeleteValue(key, "ProxyServer")
-                except Exception:
-                    pass
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-            else:
-                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, old["ProxyServer"])
-            if old["ProxyOverride"] is None:
-                try:
-                    winreg.DeleteValue(key, "ProxyOverride")
-                except Exception:
-                    pass
-            else:
-                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, old["ProxyOverride"])
-            if old["ProxyEnable"] is None:
-                try:
-                    winreg.DeleteValue(key, "ProxyEnable")
-                except Exception:
-                    pass
-            else:
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, old["ProxyEnable"])
+                    current[name] = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    current[name] = None
+            plan = _proxy_restore_plan(
+                old, current, port, "http://127.0.0.1:8765/proxy.pac", BYPASS
+            )
+            if not plan:
+                winreg.CloseKey(key)
+                key = None
+                _clear_proxy_snapshot()
+                log("系统代理已不是 SmartRoute 接管状态，保留当前设置")
+                return False
+            for name, value in plan.items():
+                if value is None:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    value_type = winreg.REG_DWORD if name == "ProxyEnable" else winreg.REG_SZ
+                    winreg.SetValueEx(key, name, 0, value_type, value)
             winreg.CloseKey(key)
+            key = None
             wininet.InternetSetOptionW(None, 39, None, 0)
             wininet.InternetSetOptionW(None, 37, None, 0)
+            if not _clear_proxy_snapshot():
+                log("系统代理已恢复，但原始快照清理失败；下次启动将再次核对", "警告")
             log("已恢复原来的系统代理设置")
+            return True
         except Exception as e:
             log("恢复系统代理失败：%s" % e, "警告")
+            return False
+        finally:
+            if key is not None:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+
 
 
 def read_system_proxy():
@@ -3151,6 +3164,65 @@ def _write_json_atomic(path, data):
             except OSError:
                 pass
             raise
+
+
+def _load_proxy_snapshot():
+    """读取上次接管前的代理快照；损坏或未知格式不作为恢复依据。"""
+    try:
+        with open(PROXY_BACKUP_PATH, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        values = payload.get("values") if isinstance(payload, dict) and payload.get("version") == 1 else None
+        if not isinstance(values, dict):
+            return None
+        if any(k not in ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
+               for k in values):
+            return None
+        if any(v is not None and not isinstance(v, (str, int)) for v in values.values()):
+            return None
+        return {k: values.get(k) for k in
+                ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")}
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log("原系统代理快照读取失败：%s" % e, "警告")
+        return None
+
+
+def _save_proxy_snapshot(values):
+    """原子保存代理快照；失败时向上抛出，阻止系统代理接管。"""
+    payload = {"version": 1, "values": {
+        k: values.get(k) for k in
+        ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
+    }}
+    _write_json_atomic(PROXY_BACKUP_PATH, payload)
+
+
+def _clear_proxy_snapshot():
+    try:
+        PROXY_BACKUP_PATH.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        log("原系统代理快照清理失败：%s" % e, "警告")
+        return False
+
+
+def _proxy_restore_plan(snapshot, current, port=8899,
+                        pac_url="http://127.0.0.1:8765/proxy.pac", bypass=""):
+    """只返回当前值仍与 SmartRoute 接管值一致的注册表项，保护用户后续修改。"""
+    expected = {
+        "AutoConfigURL": pac_url,
+        "ProxyEnable": 1,
+        "ProxyServer": "127.0.0.1:%d" % int(port),
+        "ProxyOverride": bypass,
+    }
+    owned = (current.get("AutoConfigURL") == expected["AutoConfigURL"]
+             or current.get("ProxyServer") == expected["ProxyServer"])
+    if not owned:
+        return {}
+    return {name: snapshot.get(name) for name, value in expected.items()
+            if current.get(name) == value}
 
 
 def _write_rules_atomic():
@@ -7033,7 +7105,7 @@ def main():
         print("SmartRoute 已在运行，本次启动已取消。")
         return False
 
-    _ensure_data("rules.json")
+    # 若上次异常退出留下代理快照，先只恢复仍由本程序持有的注册表项。\n    if IS_WIN and _load_proxy_snapshot():\n        restore_system_proxy(_load_proxy_snapshot())\n\n    _ensure_data("rules.json")
     _ensure_data("china_ip_list.txt")
     _migrate_legacy_assets()
     _migrate_legacy_logs()
