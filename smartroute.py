@@ -1223,34 +1223,61 @@ def _tcp_open(host, port, timeout=0.5):
 
 
 def test_upstream(host, port, mode="http"):
+    """轻量协议识别；407 仅代表代理存在，不代表可直接使用。"""
     try:
         s = socket.create_connection((host, port), timeout=1.2)
         s.settimeout(1.2)
         if mode == "socks":
             s.sendall(b"\x05\x01\x00")
-            head = s.recv(2)
-            s.close()
-            return len(head) >= 2 and head[0] == 5 and head[1] in (0, 2)
+            head = _recv_exact(s, 2)
+            return bool(head and head[0] == 5 and head[1] in (0, 2))
         req = ("CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n"
                "Proxy-Connection: Keep-Alive\r\n\r\n")
-        s.sendall(req.encode("ascii", "ignore"))
-        buf = b""
+        s.sendall(req.encode("ascii"))
+        buf = bytearray()
         while b"\r\n\r\n" not in buf and len(buf) < 8192:
-            chunk = s.recv(2048)
+            chunk = s.recv(1024)
             if not chunk:
                 break
-            buf += chunk
-        s.close()
-        if not buf.startswith(b"HTTP/"):
+            buf.extend(chunk)
+        first = bytes(buf).split(b"\r\n", 1)[0]
+        parts = first.split()
+        if not first.startswith(b"HTTP/") or len(parts) < 2:
             return False
-        status = buf.split(b"\r\n", 1)[0]
-        for code in (b" 200", b" 407", b" 403", b" 502", b" 503", b" 301", b" 302"):
-            if code in status:
-                return True
-        return False
+        try:
+            status = int(parts[1])
+        except ValueError:
+            return False
+        return status == 200
     except Exception:
         return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
 
+
+def test_upstream_profile(profile, timeout=4):
+    """验证指定配置能否建立真实 CONNECT 隧道，使用该配置独立的认证信息。"""
+    up = (str(profile.get("host") or ""), int(profile.get("port") or 0),
+          str(profile.get("proto") or "http").lower())
+    auth = (str(profile.get("auth_user") or ""), str(profile.get("auth_pass") or ""))
+    started = time.monotonic()
+    sock = None
+    try:
+        sock = _connect_upstream(up, "1.1.1.1", 443, auth_override=auth)
+        elapsed = int((time.monotonic() - started) * 1000)
+        return True, elapsed, "CONNECT 隧道建立成功"
+    except Exception as e:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return False, elapsed, str(e)[:180]
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 def arp_hosts():
     hosts = []
@@ -3889,9 +3916,9 @@ def _connect_upstream_socket(up, timeout=4):
     return socket.create_connection((host, int(up[1])), timeout=timeout)
 
 
-def _connect_upstream(up, host, port):
+def _connect_upstream(up, host, port, auth_override=None):
     """通过 SOCKS5 或 HTTP CONNECT 建立上游隧道；握手失败时始终关闭 socket。"""
-    user, pw = _upstream_auth(up)
+    user, pw = auth_override if auth_override is not None else _upstream_auth(up)
     s = _connect_upstream_socket(up, timeout=4)
     try:
         s.settimeout(4)
