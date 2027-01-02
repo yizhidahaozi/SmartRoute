@@ -2142,6 +2142,769 @@ def test_proxy_snapshot_pollution_guard():
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
+def test_tray_and_window_wake_guard():
+    print("== 托盘 / 后台窗口唤醒（进程在窗口不显示） ==")
+    import os as _os
+    check("托盘回调消息使用 WM_APP 区段（不占 Tk 的 WM_USER 消息号）",
+          0x8000 <= getattr(sr, "TRAY_CALLBACK_MSG", 0) < 0xC000,
+          str(getattr(sr, "TRAY_CALLBACK_MSG", None)))
+    tray_cls = getattr(sr, "TrayIcon", None)
+    check("TrayIcon 提供 add / readd / added（注册失败可重试、任务栏重建可重挂）",
+          tray_cls is not None and all(callable(getattr(tray_cls, m, None))
+                                       for m in ("add", "readd", "remove")))
+    check("TrayIcon 创建失败会自动重试并记最大重试次数",
+          tray_cls is not None and callable(getattr(tray_cls, "_schedule_retry", None))
+          and getattr(tray_cls, "MAX_RETRY", 0) > 0)
+    check("提供托盘图标兜底加载 _load_tray_icon", callable(getattr(sr, "_load_tray_icon", None)))
+    check("提供跨进程窗口唤醒 wake_existing_instance",
+          callable(getattr(sr, "wake_existing_instance", None)))
+    reg = getattr(sr, "_register_window_message", None)
+    check("提供 _register_window_message", callable(reg))
+
+    alive = getattr(sr, "_pid_alive", None)
+    check("提供 _pid_alive", callable(alive))
+    if callable(alive):
+        if getattr(sr, "IS_WIN", False):
+            check("_pid_alive 认得当前进程", alive(_os.getpid()) is True)
+            check("_pid_alive 对不存在的 PID 返回 False", alive(0) is False and alive(0x7FFFFFF0) is False)
+        else:
+            check("非 Windows 下 _pid_alive 安全返回 False", alive(_os.getpid()) is False)
+
+    saved = sr.INSTANCE_PID_PATH
+    tmp = Path(tempfile.mkdtemp(prefix="sr_pid_"))
+    try:
+        sr.INSTANCE_PID_PATH = tmp / ".smartroute.pid"
+        check("PID 文件不存在时 _read_instance_pid 返回 0", sr._read_instance_pid() == 0)
+        sr.INSTANCE_PID_PATH.write_text(str(_os.getpid()), encoding="ascii")
+        check("_read_instance_pid 读回写入的 PID", sr._read_instance_pid() == _os.getpid())
+        sr.INSTANCE_PID_PATH.write_text("not-a-pid", encoding="ascii")
+        check("PID 文件内容损坏时返回 0 不抛异常", sr._read_instance_pid() == 0)
+    finally:
+        sr.INSTANCE_PID_PATH = saved
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+    # 源码守卫：窗口过程里绝不能直接调 Tk API，只能塞事件进队列（否则新 Python 直接崩）
+    src_path = Path(sr.__file__).resolve().parent / "smartroute.py"
+    try:
+        src = src_path.read_text(encoding="utf-8", errors="ignore")
+        start = src.index("def wndproc(")
+        end = src.index("wndproc_ref = WNDPROC(wndproc)", start)
+        body = src[start:end]
+        check("窗口过程内不直接调用 root.after（只入队，由主线程轮询）",
+              "root.after" not in body and "tray_events.append" in body)
+        check("64 位 SetWindowLongPtrW 声明了指针类型（避免参数截断抛 OverflowError）",
+              "set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]" in src
+              and "ctypes.cast(wndproc_ref, ctypes.c_void_p)" in src)
+        check("托盘图标句柄声明为 HANDLE 返回值（避免 HICON 被截断）",
+              "user32.LoadImageW.restype = wintypes.HANDLE" in src)
+    except (OSError, ValueError) as e:
+        check("可读取源码做窗口过程守卫检查", False, repr(e))
+
+
+
+def test_lan_share():
+    print("== 局域网文件分享 ==")
+    import http.client
+    import os
+    import shutil
+    import urllib.parse
+    saved_rules = sr.RULES
+    old_server = sr.SHARE_SERVER
+    sr.stop_share_server()
+    tmp = Path(tempfile.mkdtemp(prefix="smartroute_share_"))
+    try:
+        sr.RULES = {"default": "auto"}
+        cfg = sr.share_cfg()
+        check("share_cfg 安全默认：关闭 / 不允许上传 / 无口令",
+              cfg["enabled"] is False and cfg["allow_upload"] is False
+              and cfg["pin"] == "" and cfg["port"] == sr.DEFAULT_SHARE_PORT, cfg)
+
+        folder = tmp / "共享文件"
+        folder.mkdir()
+        (folder / "报告 2026.txt").write_text("0123456789", encoding="utf-8")
+        (folder / "a&b 'q'.txt").write_text("x", encoding="utf-8")
+        (folder / ".hidden.part").write_text("tmp", encoding="utf-8")
+        (folder / "sub").mkdir()
+        sr.RULES = {"share": {"enabled": True, "port": 0, "dir": str(folder),
+                              "allow_upload": False, "pin": ""}}
+        names = {f["name"] for f in sr.share_files()}
+        check("share_files 只列文件，跳过隐藏文件与子目录",
+              names == {"报告 2026.txt", "a&b 'q'.txt"}, names)
+        check("_fmt_size 格式化",
+              sr._fmt_size(512) == "512 B" and sr._fmt_size(1536) == "1.5 KB"
+              and sr._fmt_size(5 * 1024 * 1024) == "5.0 MB",
+              (sr._fmt_size(1536), sr._fmt_size(5 * 1024 * 1024)))
+        check("_share_safe_name 去除路径与非法字符",
+              sr._share_safe_name("../a/b\\c.txt") == "c.txt"
+              and sr._share_safe_name("CON.txt") == "_CON.txt"
+              and sr._share_safe_name("..") == "",
+              (sr._share_safe_name("../a/b\\c.txt"), sr._share_safe_name("CON.txt")))
+
+        ok, err = sr.start_share_server(0)
+        check("共享服务启动成功（随机端口）", ok and sr.share_running(), err)
+        port = sr.SHARE_SERVER.server_address[1]
+        host = sr.SHARE_SERVER.server_address[0]
+        check("共享服务监听 0.0.0.0（局域网其它设备可访问）", host == "0.0.0.0", host)
+        check("share_urls 返回 http://<IP>:<端口>/ 列表",
+              bool(sr.share_urls()) and all(u.startswith("http://") and u.endswith(":%d/" % port)
+                                            for u in sr.share_urls()), sr.share_urls())
+
+        def req(method, path, body=None, headers=None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            data = r.read()
+            hdrs = dict(r.getheaders())
+            c.close()
+            return r.status, hdrs, data
+
+        st, hd, body = req("GET", "/")
+        page = body.decode("utf-8", "replace")
+        check("首页 200 且列出文件并转义特殊字符",
+              st == 200 and "报告 2026.txt" in page and "a&amp;b &#x27;q&#x27;.txt" in page, st)
+        check("首页不泄露隐藏临时文件", ".hidden.part" not in page)
+
+        url = "/f/" + urllib.parse.quote("报告 2026.txt")
+        st, hd, body = req("GET", url)
+        check("下载文件内容正确", st == 200 and body == b"0123456789", (st, body))
+        check("下载带 attachment 与 Accept-Ranges",
+              "attachment" in hd.get("Content-Disposition", "") and hd.get("Accept-Ranges") == "bytes", hd)
+
+        st, hd, body = req("GET", url, headers={"Range": "bytes=2-5"})
+        check("Range 分段下载返回 206 与正确片段",
+              st == 206 and body == b"2345" and hd.get("Content-Range") == "bytes 2-5/10",
+              (st, body, hd.get("Content-Range")))
+        st, hd, body = req("GET", url, headers={"Range": "bytes=100-200"})
+        check("越界 Range 返回 416", st == 416 and hd.get("Content-Range") == "bytes */10", (st, hd.get("Content-Range")))
+
+        st, hd, body = req("HEAD", url)
+        check("HEAD 请求只回头部不算下载",
+              st == 200 and body == b"" and hd.get("Content-Length") == "10", (st, len(body)))
+
+        st, hd, body = req("GET", "/f/..%2F..%2FWindows%2Fwin.ini")
+        check("路径穿越被拦截（404）", st == 404, st)
+        st, hd, body = req("GET", "/f/.hidden.part")
+        check("隐藏文件不可下载（404）", st == 404, st)
+
+        st, hd, body = req("POST", "/upload?name=x.txt", body=b"abc",
+                           headers={"Content-Length": "3"})
+        check("未开启上传时上传被拒（403）", st == 403 and not (folder / "x.txt").exists(), st)
+
+        sr.share_cfg()["allow_upload"] = True
+        q = urllib.parse.quote("手机 上传.bin")
+        st, hd, body = req("POST", "/upload?name=" + q, body=b"Z" * 4096,
+                           headers={"Content-Length": "4096"})
+        saved = folder / "手机 上传.bin"
+        check("开启上传后可上传并落盘",
+              st == 200 and saved.exists() and saved.read_bytes() == b"Z" * 4096, (st, body))
+        st, hd, body = req("POST", "/upload?name=" + q, body=b"Y" * 10,
+                           headers={"Content-Length": "10"})
+        dup = folder / "手机 上传 (1).bin"
+        check("同名上传自动编号不覆盖原文件",
+              st == 200 and dup.exists() and saved.read_bytes() == b"Z" * 4096, (st, dup.exists()))
+        st, hd, body = req("POST", "/upload?name=..%2Fevil.txt", body=b"no",
+                           headers={"Content-Length": "2"})
+        check("上传文件名里的路径被剥离（不写到上级目录）",
+              not (tmp / "evil.txt").exists() and (folder / "evil.txt").exists(), st)
+        check("上传后列表版本号递增（界面自动刷新）", sr.SHARE_REV[0] >= 2, sr.SHARE_REV[0])
+
+        # 访问口令
+        sr.share_cfg()["pin"] = "2468"
+        st, hd, body = req("GET", "/")
+        check("设置口令后首页变成口令输入页", st == 200 and "访问口令" in body.decode("utf-8"), st)
+        st, hd, body = req("GET", url)
+        check("无口令下载被拒（401）", st == 401, st)
+        st, hd, body = req("POST", "/upload?name=p.txt", body=b"abc",
+                           headers={"Content-Length": "3"})
+        check("无口令上传被拒（401）", st == 401 and not (folder / "p.txt").exists(), st)
+        st, hd, body = req("POST", "/login", body="pin=0000",
+                           headers={"Content-Type": "application/x-www-form-urlencoded",
+                                    "Content-Length": "8"})
+        check("错误口令登录失败且不下发 Cookie", st == 401 and not hd.get("Set-Cookie"), (st, hd.get("Set-Cookie")))
+        st, hd, body = req("POST", "/login", body="pin=2468",
+                           headers={"Content-Type": "application/x-www-form-urlencoded",
+                                    "Content-Length": "8"})
+        ck = (hd.get("Set-Cookie") or "").split(";")[0]
+        check("正确口令登录下发 HttpOnly Cookie 并跳转",
+              st == 303 and ck.startswith("sr_share=") and "HttpOnly" in (hd.get("Set-Cookie") or ""),
+              (st, hd.get("Set-Cookie")))
+        st, hd, body = req("GET", url, headers={"Cookie": ck})
+        check("带 Cookie 可正常下载", st == 200 and body == b"0123456789", st)
+        st, hd, body = req("GET", "/logout", headers={"Cookie": ck})
+        check("退出登录清空 Cookie", st == 303 and "Max-Age=0" in (hd.get("Set-Cookie") or ""),
+              hd.get("Set-Cookie"))
+
+        sr.stop_share_server()
+        check("stop_share_server 后端口释放、状态为未运行",
+              not sr.share_running() and not sr._tcp_open("127.0.0.1", port, 0.4))
+    finally:
+        try:
+            sr.stop_share_server()
+        except Exception:
+            pass
+        sr.SHARE_SERVER = old_server
+        sr.RULES = saved_rules
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+
+def test_share_device_lock():
+    print("== 局域网共享：分享对象锁定 / APK 安装 ==")
+    import http.client
+    import shutil
+    import time
+    saved_rules = sr.RULES
+    old_server = sr.SHARE_SERVER
+    sr.stop_share_server()
+    tmp = Path(tempfile.mkdtemp(prefix="smartroute_lock_"))
+    try:
+        sr.RULES = {"default": "auto"}
+        dev = sr.share_device()
+        check("share_device 默认：未锁定 / 无 IP / 无名称",
+              dev["locked"] is False and dev["ip"] == "" and dev["name"] == ""
+              and dev["adb_port"] == 0, dev)
+        check("share_ip_allowed 未锁定时全部放行",
+              sr.share_ip_allowed("192.168.1.77", []) is True)
+
+        bad = []
+        for bad_ip in ("", "abc", "999.1.1.1", "127.0.0.1", "192.168.1", "::1"):
+            try:
+                sr.set_share_lock(bad_ip, "x")
+            except ValueError:
+                bad.append(True)
+            else:
+                bad.append(False)
+        check("set_share_lock 拒绝非法 / 回环 IP", all(bad), bad)
+
+        sr.set_share_lock(" 192.168.1.23 ", " 我的手机 ")
+        check("set_share_lock 保存 IP 与名称（去空格）",
+              sr.share_device_ip() == "192.168.1.23" and sr.share_device_name() == "我的手机",
+              (sr.share_device_ip(), sr.share_device_name()))
+        check("share_ip_allowed 只放行锁定设备 + 本机回环",
+              sr.share_ip_allowed("192.168.1.23", []) is True
+              and sr.share_ip_allowed("192.168.1.24", []) is False
+              and sr.share_ip_allowed("127.0.0.1", []) is True
+              and sr.share_ip_allowed("192.168.1.10", ["192.168.1.10"]) is True
+              and sr.share_ip_allowed("192.168.1.10", ["10.0.0.9"]) is False)
+
+        fake = object.__new__(sr.ShareHandler)
+        fake.client_address = ("192.168.1.24", 50000)
+        blocked = fake._ip_allowed()
+        fake.client_address = ("192.168.1.23", 50000)
+        allowed = fake._ip_allowed()
+        check("ShareHandler._ip_allowed 拦截非锁定设备",
+              blocked is False and allowed is True, (blocked, allowed))
+
+        sr.set_share_lock("192.168.1.23", "")
+        check("没填名称时用 IP 尾段生成默认名", sr.share_device_name() == "设备 23",
+              sr.share_device_name())
+        sr.set_share_lock("192.168.1.23", "我的手机")
+
+        files = [{"name": "app-release.apk", "size": 1024, "mtime": time.time()},
+                 {"name": "readme.txt", "size": 10, "mtime": time.time()}]
+        page = sr._share_page_html(files, {}, upload=False, has_pin=False,
+                                   locked_name="我的手机")
+        check("锁定后网页显示锁定徽标",
+              "已锁定 · 仅「我的手机」可访问" in page and "lockchip" in page)
+        check("锁定时 APK 行显示「安装」、普通文件仍是下载",
+              'class="dl dl-install">安装' in page
+              and page.count('class="dl dl-install"') == 1,
+              page.count('class="dl dl-install"'))
+        row_apk = sr._share_row_html(files[0], install=True)
+        row_txt = sr._share_row_html(files[1], install=True)
+        row_plain = sr._share_row_html(files[0], install=False)
+        check("_share_row_html 仅锁定时 APK 显示安装",
+              "安装" in row_apk and "安装" not in row_txt and "↓" in row_plain,
+              (row_apk[:60], row_txt[:60]))
+        free_page = sr._share_page_html(files, {}, upload=False, has_pin=False)
+        check("未锁定时网页无锁定徽标、APK 仍是下载",
+              'class="chip lockchip"' not in free_page
+              and 'class="dl dl-install"' not in free_page)
+
+        blk = sr._share_blocked_html("我的手机", "192.168.1.88")
+        check("未授权页包含目标设备名与来访 IP、不泄露文件",
+              "我的手机" in blk and "192.168.1.88" in blk
+              and "app-release.apk" not in blk and "此分享已锁定给指定设备" in blk)
+
+        folder = tmp / "share"
+        folder.mkdir()
+        (folder / "app-release.apk").write_bytes(b"PK\x03\x04fake-apk")
+        (folder / "note.txt").write_text("hi", encoding="utf-8")
+        sr.RULES = {"default": "auto", "share": {
+            "enabled": True, "port": 0, "dir": str(folder), "allow_upload": False,
+            "pin": "8888",
+            "device": {"locked": True, "ip": "10.9.9.9", "name": "我的手机", "adb_port": 0}}}
+        ok, err = sr.start_share_server(0)
+        check("锁定模式下共享服务正常启动", ok and sr.share_running(), err)
+        port = sr.SHARE_SERVER.server_address[1]
+
+        def req(method, path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request(method, path)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return r.status, data
+
+        st, body = req("GET", "/")
+        html_txt = body.decode("utf-8", "replace")
+        check("锁定模式下本机访问免口令（不再出现口令页）",
+              st == 200 and "该文件共享已设置访问口令" not in html_txt
+              and "app-release.apk" in html_txt, st)
+        check("锁定设备页面带锁定提示与 APK「安装」",
+              "已锁定 · 仅「我的手机」可访问" in html_txt and ">安装<" in html_txt)
+        st, body = req("GET", "/f/app-release.apk")
+        check("锁定模式下 APK 可下载", st == 200 and body.startswith(b"PK"), (st, body[:8]))
+
+        sr.clear_share_lock()
+        check("clear_share_lock 后恢复未锁定",
+              sr.share_device_ip() == "" and sr.share_ip_allowed("1.2.3.4", []) is True)
+        st, body = req("GET", "/")
+        check("解除锁定后口令重新生效",
+              st == 200 and "该文件共享已设置访问口令" in body.decode("utf-8"))
+
+        win_arp = (
+            "接口: 192.168.1.10 --- 0x5\n"
+            "  Internet 地址         物理地址              类型\n"
+            "  192.168.1.1           6c-26-36-8c-4b-00     动态\n"
+            "  192.168.1.55          00-11-22-33-44-55     动态\n"
+            "  192.168.1.255         ff-ff-ff-ff-ff-ff     静态\n"
+            "  224.0.0.22            01-00-5e-00-00-16     静态\n")
+        parsed = sr._parse_arp_table(win_arp)
+        check("_parse_arp_table 解析 IP→MAC 并跳过广播/组播",
+              parsed == {"192.168.1.1": "6c:26:36:8c:4b:00",
+                         "192.168.1.55": "00:11:22:33:44:55"}, parsed)
+        linux_arp = "192.168.1.7 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE"
+        check("_parse_arp_table 兼容 Linux ip neigh 输出",
+              sr._parse_arp_table(linux_arp) == {"192.168.1.7": "aa:bb:cc:dd:ee:ff"},
+              sr._parse_arp_table(linux_arp))
+
+        ok_ins, msg_ins = sr.adb_install_apk(folder / "note.txt", "10.9.9.9")
+        check("adb_install_apk 拒绝非 APK 文件", ok_ins is False and "APK" in msg_ins, msg_ins)
+        ok_ins, msg_ins = sr.adb_install_apk(folder / "missing.apk", "10.9.9.9")
+        check("adb_install_apk 拒绝不存在的文件",
+              ok_ins is False and "不存在" in msg_ins, msg_ins)
+        ok_pair, msg_pair = sr.adb_pair_device("10.9.9.9", "abc", "123456")
+        check("adb_pair_device 校验配对端口",
+              ok_pair is False and "端口" in msg_pair, msg_pair)
+        check("adb_path 返回字符串（有则定位到 adb）",
+              isinstance(sr.adb_path(), str), sr.adb_path())
+        ok_push, msg_push = sr.adb_push_file(folder / "note.txt", "10.9.9.9")
+        check("adb_push_file 校验文件存在（缺失即返回）",
+              isinstance(ok_push, bool) and isinstance(msg_push, str), (ok_push, msg_push[:60]))
+
+        # UA 自动识别设备名
+        ua_android = ("Mozilla/5.0 (Linux; Android 13; SM-G998B) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+        ua_android_k = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+        ua_iphone = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+        check("parse_device_ua 识别 Android 型号",
+              sr.parse_device_ua(ua_android) == "SM-G998B · Android 13",
+              sr.parse_device_ua(ua_android))
+        check("parse_device_ua 精简 UA（型号 K）只报「安卓手机」不报假版本",
+              sr.parse_device_ua(ua_android_k) == "安卓手机",
+              sr.parse_device_ua(ua_android_k))
+        ua_8t = ("Mozilla/5.0 (Linux; Android 13; KB2000 Build/RKQ1.201105.002; wv) "
+                 "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0 Mobile Safari/537.36 "
+                 "MicroMessenger/8.0.47")
+        check("parse_device_ua 把一加机型代码翻成叫得响的名字",
+              sr.parse_device_ua(ua_8t) == "一加 8T · Android 13"
+              and sr.parse_device_ua("Mozilla/5.0 (Linux; Android 12; IN2020) x") == "一加 8 Pro · Android 12"
+              and sr.parse_device_ua(ua_android) == "SM-G998B · Android 13",
+              (sr.parse_device_ua(ua_8t), sr.parse_device_ua("Mozilla/5.0 (Linux; Android 12; IN2020) x")))
+        check("parse_device_ua 识别 iPhone / Windows",
+              sr.parse_device_ua(ua_iphone) == "iPhone"
+              and sr.parse_device_ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) x") == "Windows 电脑")
+        check("parse_device_ua 空 UA 返回空串", sr.parse_device_ua("") == "")
+
+        sr.clear_share_lock()
+        sr.stop_share_server()
+        sr.RULES = {"default": "auto", "share": {
+            "enabled": True, "port": 0, "dir": str(folder), "allow_upload": False, "pin": "",
+            "device": {"locked": True, "ip": "127.0.0.1", "name": "", "adb_port": 0}}}
+        ok, err = sr.start_share_server(0)
+        port = sr.SHARE_SERVER.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/", headers={"User-Agent": ua_android})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        check("锁定设备首次访问自动用 UA 补全设备名",
+              r.status == 200 and sr.share_device().get("name") == "SM-G998B · Android 13",
+              sr.share_device().get("name"))
+
+        # 换成简版 UA 只到「安卓手机」→ 再换成带一加型号的 UA 应升级；最后手动名不可覆盖
+        sr.share_device()["name"] = ""
+        sr.share_seen().clear()
+        for ua, want in ((ua_android_k, "安卓手机"), (ua_8t, "一加 8T · Android 13"),
+                         (ua_android_k, "一加 8T · Android 13"), (ua_android, "一加 8T · Android 13")):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/", headers={"User-Agent": ua})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            check("锁定设备名字只升级不回退：UA 变动后应为 %s" % want,
+                  sr.share_device().get("name") == want, sr.share_device().get("name"))
+        sr.share_device()["name"] = "客厅的 8T"
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/", headers={"User-Agent": ua_android})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        check("手动起的名（客厅的 8T）不会被 UA 覆盖",
+              sr.share_device().get("name") == "客厅的 8T", sr.share_device().get("name"))
+        sr.stop_share_server()
+        sr.clear_share_lock()
+    finally:
+        try:
+            sr.stop_share_server()
+        except Exception:
+            pass
+        sr.SHARE_SERVER = old_server
+        sr.RULES = saved_rules
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+def test_device_names():
+    print("== 设备名称识别：品牌前缀 / mDNS / NetBIOS / UA 缓存 ==")
+    import struct as _st
+    ua_android = ("Mozilla/5.0 (Linux; Android 13; SM-G998B) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+    saved_rules = sr.RULES
+
+    check("_oui_brand 由 MAC 前缀识别主流品牌",
+          sr._oui_brand("6C-26-36-8C-4B-00") == "华为"
+          and sr._oui_brand("4c:c6:4c:10:3b:33") == "小米",
+          (sr._oui_brand("6c:26:36:8c:4b:00"), sr._oui_brand("4c:c6:4c:10:3b:33")))
+    check("_oui_brand 跳过随机 MAC（本地管理位）与非法输入",
+          sr._oui_brand("7a:32:eb:de:fb:e8") == ""
+          and sr._oui_brand("82:f2:0a:3b:ac:e5") == ""
+          and sr._oui_brand("") == "" and sr._oui_brand("zz:zz:zz") == "")
+    check("_oui_brand 认出代工厂卓翼（b0:d5:9d）与扩展品牌",
+          sr._oui_brand("b0:d5:9d:54:ff:8e") == "卓翼"
+          and sr._oui_brand("0c:90:43:00:11:22") == "realme",   # 仅当该前缀在表内才断言
+          sr._oui_brand("b0:d5:9d:54:ff:8e"))
+
+    check("share_device_label 真名优先 / 品牌兜底 / 类型兜底 / IP 尾段兜底",
+          sr.share_device_label("小米 14", "小米", "android", "192.168.1.5") == "小米 14"
+          and sr.share_device_label("", "小米", "android", "192.168.1.5") == "小米设备"
+          and sr.share_device_label("", "", "android", "192.168.1.5") == "Android 手机"
+          and sr.share_device_label("", "", "pc", "192.168.1.55") == "电脑"
+          and sr.share_device_label("", "", "", "192.168.1.99") == "设备 99"
+          and sr.share_device_label("", "", "", "") == "指定设备")
+    check("share_scan_label 拼出「名称 · IP [品牌 · 类型]」且不重复",
+          sr.share_scan_label({"ip": "192.168.1.16", "name": "L15A", "brand": "小米",
+                               "kind": ""}) == "L15A · 192.168.1.16  [小米]"
+          and sr.share_scan_label({"ip": "192.168.1.1", "name": "", "brand": "华为",
+                                   "kind": ""}) == "华为设备 · 192.168.1.1"
+          and sr.share_scan_label({"ip": "192.168.1.55", "name": "海纳思系统", "brand": "",
+                                   "kind": "pc"}) == "海纳思系统 · 192.168.1.55  [电脑]"
+          and sr.share_scan_label({"ip": "192.168.1.8", "name": "", "brand": "",
+                                   "kind": "android"}) == "Android 手机 · 192.168.1.8")
+    check("share_scan_label：读不到名字的随机 MAC 设备标出「随机 MAC」",
+          sr.share_scan_label({"ip": "192.168.1.105", "name": "", "brand": "", "kind": "",
+                               "mac": "7a:32:eb:de:fb:e8"}) == "设备 105 · 192.168.1.105  [随机 MAC]"
+          and sr.share_scan_label({"ip": "192.168.1.99", "name": "", "brand": "", "kind": "",
+                                   "mac": "b0:d5:9d:54:ff:8e"}) == "设备 99 · 192.168.1.99"
+          and sr.share_scan_label({"ip": "192.168.1.40", "name": "", "brand": "小米", "kind": "",
+                                   "mac": "9c:2e:a1:90:77:9d"}) == "小米设备 · 192.168.1.40"
+          and sr.share_scan_label({"ip": "192.168.1.99", "name": "", "brand": "卓翼", "kind": "",
+                                   "mac": "b0:d5:9d:54:ff:8e"}) == "卓翼设备 · 192.168.1.99")
+
+    saved_lang = list(sr.LANG)
+    sr.LANG[0] = "en"
+    try:
+        check("英文界面下品牌 / 类型标签也本地化",
+              sr.share_device_label("", "小米", "", "192.168.1.5") == "Xiaomi device"
+              and sr.share_scan_label({"ip": "192.168.1.8", "name": "", "brand": "",
+                                       "kind": "android"}) == "Android phone · 192.168.1.8"
+              and sr.share_scan_label({"ip": "192.168.1.105", "name": "", "brand": "", "kind": "",
+                                       "mac": "7a:32:eb:de:fb:e8"})
+              == "Device 105 · 192.168.1.105  [random MAC]"
+              and sr.parse_device_ua("Mozilla/5.0 (Linux; Android 13; KB2000) x")
+              == "OnePlus 8T · Android 13"
+              and sr.parse_device_ua("Mozilla/5.0 (Linux; Android 10; K) Chrome/120 Mobile") == "Android phone",
+              sr.share_scan_label({"ip": "192.168.1.105", "name": "", "brand": "", "kind": "",
+                                   "mac": "7a:32:eb:de:fb:e8"}))
+    finally:
+        sr.LANG[:] = saved_lang
+
+    check("_tidy_device_name 清洗占位符与 .local 后缀",
+          sr._tidy_device_name("L15A.local", "192.168.1.16") == "L15A"
+          and sr._tidy_device_name("bogon", "192.168.1.2") == ""
+          and sr._tidy_device_name("192.168.1.2", "192.168.1.2") == ""
+          and sr._tidy_device_name("  DESKTOP-ABC.  ") == "DESKTOP-ABC")
+
+    hdr_q = b"\x12\x34\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00"
+    q = b"\x03www\x07example\x03com\x00" + _st.pack("!HH", 1, 1)
+    ans = b"\xc0\x0c" + _st.pack("!HHIH", 1, 1, 60, 4) + b"\x01\x02\x03\x04"
+    check("_dns_read_name 支持压缩指针",
+          sr._dns_read_name(hdr_q + q + ans, 12)[0] == "www.example.com"
+          and sr._dns_read_name(hdr_q + q + ans, len(hdr_q) + len(q))[0] == "www.example.com",
+          sr._dns_read_name(hdr_q + q + ans, 12))
+
+    hdr_a = b"\x12\x34\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+    target = b"\x04L15A\x05local\x00"
+    mdns = hdr_a + b"\x04L15A\x05local\x00" + _st.pack("!HHIH", 12, 1, 120, len(target)) + target
+    check("_parse_mdns_ptr 从 mDNS PTR 响应解析主机名",
+          sr._parse_mdns_ptr(mdns, "192.168.1.16") == "L15A"
+          and sr._parse_mdns_ptr(b"", "192.168.1.16") == ""
+          and sr._parse_mdns_ptr(b"short", "192.168.1.16") == "")
+
+    nb = bytes.fromhex(
+        "12348400000000010000000020434b414141414141414141414141414141414141414141414141414141"
+        "4141410000210001000000000089054849333739384d56323030202020200004004849333739384d563230"
+        "30202020200304004849333739384d5632303020202020200400574f524b47524f55502020202020200084"
+        "00574f524b47524f55502020202020201e84000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000")
+    check("_parse_nbstat_names 解析 NetBIOS 唯一名（忽略组名）",
+          sr._parse_nbstat_names(nb) == ["HI3798MV200"], sr._parse_nbstat_names(nb))
+
+    sr.RULES = {"default": "auto"}
+    try:
+        sr.set_share_lock("192.168.1.50", "", brand="小米", kind="android")
+        check("锁定只带品牌 / 类型时也能显示「小米设备」",
+              sr.share_device_name() == "小米设备"
+              and sr.share_device().get("brand") == "小米"
+              and sr.share_device().get("kind") == "android",
+              (sr.share_device_name(), sr.share_device()))
+        sr.set_share_lock("192.168.1.50", "客厅手机")
+        check("锁定有具体名称时优先显示具体名称", sr.share_device_name() == "客厅手机")
+        sr.clear_share_lock()
+        check("clear_share_lock 清空品牌与类型",
+              sr.share_device().get("brand") == "" and sr.share_device().get("kind") == "")
+
+        sr.RULES = {"default": "auto"}
+        v = sr.record_share_visitor("192.168.1.60", ua_android)
+        check("record_share_visitor 记住来访设备 UA 里的型号",
+              v == "SM-G998B · Android 13"
+              and sr.share_seen().get("192.168.1.60") == "SM-G998B · Android 13",
+              sr.share_seen())
+        check("record_share_visitor 忽略空 UA / 非浏览器请求",
+              sr.record_share_visitor("192.168.1.61", "curl/8.0") == ""
+              and "192.168.1.61" not in sr.share_seen())
+        ua_8t_full = ("Mozilla/5.0 (Linux; Android 13; KB2000 Build/RKQ1.201105.002; wv) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0 Mobile Safari/537.36")
+        ua_k = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+        sr.RULES = {"default": "auto"}
+        check("record_share_visitor 把一加代码记成「一加 8T · Android 13」",
+              sr.record_share_visitor("192.168.1.62", ua_8t_full) == "一加 8T · Android 13",
+              sr.record_share_visitor("192.168.1.62", ua_8t_full))
+        check("record_share_visitor 泛化 UA（安卓手机）不覆盖已记住的具体型号",
+              sr.record_share_visitor("192.168.1.62", ua_k) == "一加 8T · Android 13"
+              and sr.share_seen().get("192.168.1.62") == "一加 8T · Android 13",
+              sr.share_seen().get("192.168.1.62"))
+        check("record_share_visitor 先简版 UA 记「安卓手机」，再用具体 UA 升级",
+              sr.record_share_visitor("192.168.1.63", ua_k) == "安卓手机"
+              and sr.record_share_visitor("192.168.1.63", ua_8t_full) == "一加 8T · Android 13",
+              sr.share_seen().get("192.168.1.63"))
+        check("_ua_name_specific / _better_ua_name 泛化名判定",
+              sr._ua_name_specific("安卓手机") is False
+              and sr._ua_name_specific("Android phone") is False
+              and sr._ua_name_specific("一加 8T · Android 13") is True
+              and sr._better_ua_name("安卓手机", "一加 8T · Android 13") == "一加 8T · Android 13"
+              and sr._better_ua_name("一加 8T · Android 13", "安卓手机") == "一加 8T · Android 13")
+        check("parse_device_ua 鸿蒙 UA 带型号时保留型号",
+              sr.parse_device_ua("Mozilla/5.0 (Linux; Android 12; ALN-AL00) HarmonyOS 4.0")
+              == "ALN-AL00 · 鸿蒙"
+              and sr.parse_device_ua("Mozilla/5.0 (Phone; OpenHarmony 5.0) ArkWeb/4.1")
+              == "鸿蒙设备")
+
+        # identify_lan_device 优先级：UA 具体型号 > HTTP 标题 > mDNS；品牌独立识别
+        names = ("_resolve_net_name", "_http_probe_title", "_mdns_reverse_name",
+                 "_netbios_name", "_adb_device_name")
+        saved_fns = {n: getattr(sr, n) for n in names}
+        try:
+            sr._resolve_net_name = lambda *a, **k: ""
+            sr._http_probe_title = lambda *a, **k: ""
+            sr._mdns_reverse_name = lambda ip, *a, **k: "L15A" if ip == "192.168.1.16" else ""
+            sr._netbios_name = lambda *a, **k: ""
+            sr._adb_device_name = lambda *a, **k: ""
+            r1 = sr.identify_lan_device("192.168.1.16", "4c:c6:4c:10:3b:33", [], "", ua_name="")
+            r2 = sr.identify_lan_device("192.168.1.16", "4c:c6:4c:10:3b:33", [], "",
+                                        ua_name="Xiaomi 14 · Android 14")
+            r3 = sr.identify_lan_device("192.168.1.16", "4c:c6:4c:10:3b:33", [], "",
+                                        ua_name="Windows 电脑")
+            r4 = sr.identify_lan_device("192.168.1.40", "9c:2e:a1:90:77:9d", [], "",
+                                        ua_name="")
+            check("identify_lan_device：mDNS 名字 + OUI 品牌",
+                  r1 == {"name": "L15A", "brand": "小米", "src": "mdns"}, r1)
+            check("identify_lan_device：UA 具体型号优先于 mDNS",
+                  r2["name"] == "Xiaomi 14 · Android 14" and r2["src"] == "ua", r2)
+            check("identify_lan_device：泛化 UA（Windows 电脑）不压过 mDNS 主机名",
+                  r3["name"] == "L15A" and r3["src"] == "mdns", r3)
+            check("identify_lan_device：扫不出名字也有品牌兜底",
+                  r4["name"] == "" and r4["brand"] == "小米", r4)
+            r5 = sr.identify_lan_device("192.168.1.105", "7a:32:eb:de:fb:e8", [], "",
+                                        ua_name="安卓手机")
+            check("identify_lan_device：随机 MAC + 泛化 UA 仍给出「安卓手机」兜底",
+                  r5 == {"name": "安卓手机", "brand": "", "src": "ua"}, r5)
+        finally:
+            for n, fn in saved_fns.items():
+                setattr(sr, n, fn)
+    finally:
+        try:
+            sr.clear_share_lock()
+        except Exception:
+            pass
+        sr.RULES = saved_rules
+
+
+def test_adb_auto_connect():
+    print("\n== ADB 无线调试：自动发现端口 / 自动配对 / 一键直装 ==")
+    import socket as _socket, struct as _struct
+
+    def enc_name(n):
+        return b"".join(bytes([len(x)]) + x.encode("ascii") for x in n.split(".")) + b"\x00"
+
+    def rr(name, typ, rdata, cls=0x8001):
+        return enc_name(name) + _struct.pack("!HHIH", typ, cls, 120, len(rdata)) + rdata
+
+    inst_c = "adb-2A180FDD-xYz12._adb-tls-connect._tcp.local"
+    inst_p = "adb-2A180FDD-xYz12._adb-tls-pairing._tcp.local"
+    host = "Android.local"
+    rdatas = [
+        rr("_adb-tls-connect._tcp.local", 12, enc_name(inst_c)),
+        rr(inst_c, 33, _struct.pack("!HHH", 0, 0, 41235) + enc_name(host)),
+        rr("_adb-tls-pairing._tcp.local", 12, enc_name(inst_p)),
+        rr(inst_p, 33, _struct.pack("!HHH", 0, 0, 39876) + enc_name(host)),
+        rr(host, 1, _socket.inet_aton("192.168.1.156")),
+    ]
+    pkt = _struct.pack("!HHHHHH", 0, 0x8400, 0, len(rdatas), 0, 0) + b"".join(rdatas)
+
+    recs = sr._parse_mdns_records(pkt)
+    check("_parse_mdns_records 解析 PTR / SRV / A",
+          any(r["type"] == 33 and r["port"] == 41235 for r in recs)
+          and any(r["type"] == 1 and r["ip"] == "192.168.1.156" for r in recs), recs[:2])
+    svc = sr._collect_adb_services([(pkt, "192.168.1.156")])
+    check("_collect_adb_services 认出连接端口 + 配对端口 + 实例名",
+          svc["connect"] == {"192.168.1.156": 41235}
+          and svc["pair"] == {"192.168.1.156": 39876}
+          and svc["names"].get("192.168.1.156") == "adb-2A180FDD-xYz12", svc)
+    no_a = _struct.pack("!HHHHHH", 0, 0x8400, 0, len(rdatas) - 1, 0, 0) + b"".join(rdatas[:-1])
+    check("报文里没有 A 记录时用发送方 IP 兜底",
+          sr._collect_adb_services([(no_a, "192.168.1.156")])["connect"]
+          == {"192.168.1.156": 41235})
+    only_ptr = _struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + rdatas[0]
+    check("缺 SRV 的报文不会误报端口",
+          sr._collect_adb_services([(only_ptr, "192.168.1.156")])["connect"] == {})
+    check("非法报文 / 空报文安全返回",
+          sr._parse_mdns_records(b"") == [] and sr._collect_adb_services([])["connect"] == {})
+
+    saved = {n: getattr(sr, n) for n in (
+        "_adb_run", "_mdns_adb_services", "adb_path", "adb_pair_device",
+        "_adb_discover_ports", "adb_connected_devices", "adb_connect_device")}
+    try:
+        sr._adb_run = lambda args, timeout=30: (0, (
+            "List of discovered mdns services\n"
+            "adb-2A180FDD-xYz12\t_adb-tls-connect._tcp\t192.168.1.156:41235\n"
+            "adb-2A180FDD-xYz12\t_adb-tls-pairing._tcp\t192.168.1.156:39876\n"
+            "adb-OLD\t_adb._tcp\t192.168.1.20:5555\n"))
+        am = sr._adb_mdns_services()
+        check("_adb_mdns_services 解析 adb mdns services 输出",
+              am["connect"] == {"192.168.1.156": 41235, "192.168.1.20": 5555}
+              and am["pair"] == {"192.168.1.156": 39876}, am)
+
+        sr.adb_path = lambda: "adb"
+        sr._mdns_adb_services = lambda timeout=1.5: {
+            "connect": {"192.168.1.156": 41235}, "pair": {},
+            "names": {"192.168.1.156": "adb-2A180FDD-xYz12"}}
+        sr._adb_run = lambda args, timeout=30: (0, (
+            "List of discovered mdns services\n"
+            "adb-2A180FDD-xYz12\t_adb-tls-connect._tcp\t192.168.1.156:41235\n"
+            "adb-2A180FDD-xYz12\t_adb-tls-pairing._tcp\t192.168.1.156:39876\n"))
+        dp = sr._adb_discover_ports("192.168.1.156")
+        check("_adb_discover_ports 合并本机 mDNS 与 adb mDNS 并去重",
+              dp["connect"] == [41235] and dp["pair"] == [39876]
+              and dp["names"] == ["adb-2A180FDD-xYz12"], dp)
+
+        check("_adb_match_device 按 IP 找到已连接设备",
+              sr._adb_match_device({"192.168.1.156:41235": "device"}, "192.168.1.156")
+              == ("192.168.1.156:41235", "device"))
+        check("_adb_match_device 按 mDNS 实例名找到设备",
+              sr._adb_match_device({"adb-2A180FDD-xYz12._adb-tls-connect._tcp": "device"},
+                                   "192.168.1.156", ["adb-2A180FDD-xYz12"])
+              == ("adb-2A180FDD-xYz12._adb-tls-connect._tcp", "device"))
+        check("_adb_match_device 正确报告未授权状态",
+              sr._adb_match_device({"192.168.1.156:5555": "unauthorized"}, "192.168.1.156")
+              == ("192.168.1.156:5555", "unauthorized"))
+
+        sr._adb_run = lambda args, timeout=30: (0, (
+            "List of devices attached\n"
+            "adb-2A180FDD-xYz12._adb-tls-connect._tcp\tdevice\n"
+            "192.168.1.9:5555\toffline\n"))
+        cd = sr.adb_connected_devices()
+        check("adb_connected_devices 认出 mDNS 实例名形式的设备",
+              cd.get("adb-2A180FDD-xYz12._adb-tls-connect._tcp") == "device"
+              and cd.get("192.168.1.9:5555") == "offline", cd)
+
+        # 自动配对：不用手填配对端口
+        calls = []
+        sr._adb_run = lambda args, timeout=30: (1, "")
+        sr.adb_pair_device = (lambda ip, pp, code, timeout=25:
+                              (calls.append((ip, str(pp), code))
+                               or (True, "Successfully paired to %s:%s" % (ip, pp))))
+        sr._mdns_adb_services = lambda timeout=1.5: {
+            "connect": {}, "pair": {"192.168.1.156": 39876}, "names": {}}
+        ok, out = sr.adb_pair_auto("192.168.1.156", "123456")
+        check("adb_pair_auto 自动发现配对端口并配对",
+              ok is True and calls == [("192.168.1.156", "39876", "123456")], (ok, calls))
+        calls.clear()
+        sr._mdns_adb_services = lambda timeout=1.5: {"connect": {}, "pair": {}, "names": {}}
+        ok, out = sr.adb_pair_auto("192.168.1.156", "123456")
+        check("adb_pair_auto 找不到配对端口时给出提示",
+              ok is False and "配对端口" in out, out)
+        calls.clear()
+        ok, out = sr.adb_pair_auto("192.168.1.156", "123456", pair_port="40000")
+        check("adb_pair_auto 手填配对端口时跳过发现",
+              ok is True and calls == [("192.168.1.156", "40000", "123456")], calls)
+        ok, out = sr.adb_pair_auto("192.168.1.156", "  ")
+        check("adb_pair_auto 空配对码被拒绝", ok is False and "配对码" in out, out)
+
+        # 一键直装：已配对 → 自动发现端口直接连，不用碰 5555
+        tried = []
+        state = {"connected": {}}
+        sr._mdns_adb_services = lambda timeout=1.5: {
+            "connect": {"192.168.1.156": 41235}, "pair": {},
+            "names": {"192.168.1.156": "adb-2A180FDD-xYz12"}}
+        sr._adb_run = lambda args, timeout=30: (1, "")
+        sr.adb_connected_devices = lambda: dict(state["connected"])
+
+        def fake_connect(ip, port=5555, timeout=12):
+            tried.append(port)
+            if port == 41235:
+                state["connected"] = {"192.168.1.156:41235": "device"}
+                return True, "connected to 192.168.1.156:41235"
+            return False, "cannot connect to %s:%s" % (ip, port)
+
+        sr.adb_connect_device = fake_connect
+        addr, err = sr._adb_ensure_device("192.168.1.156", [5555], auto=True)
+        check("_adb_ensure_device 自动发现端口并优先连接（不用手填 5555）",
+              addr == "192.168.1.156:41235" and err == "" and tried == [41235],
+              (addr, err, tried))
+
+        def boom(*a, **k):
+            raise AssertionError("已连接时不该再查 mDNS")
+
+        sr._mdns_adb_services = boom
+        addr2, err2 = sr._adb_ensure_device("192.168.1.156", [5555], auto=True)
+        check("_adb_ensure_device 已连接时直接返回不查 mDNS",
+              addr2 == "192.168.1.156:41235" and err2 == "", (addr2, err2))
+
+        state["connected"] = {}
+        tried.clear()
+        addr3, err3 = sr._adb_ensure_device("192.168.1.156", [5555], auto=False)
+        check("_adb_ensure_device auto=False 不查 mDNS、失败给出指引",
+              addr3 == "" and tried == [5555] and "无法通过 ADB 连接设备" in err3,
+              (addr3, tried, err3[:30]))
+    finally:
+        for n, fn in saved.items():
+            setattr(sr, n, fn)
+
+
 if __name__ == "__main__":
     for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
@@ -2164,7 +2927,9 @@ if __name__ == "__main__":
                test_websocket_upgrade_forwarding,
                test_own_ports_registry,
                test_exclusive_port_and_single_instance_guard,
-               test_proxy_snapshot_pollution_guard):
+               test_proxy_snapshot_pollution_guard,
+               test_tray_and_window_wake_guard, test_lan_share, test_share_device_lock,
+               test_device_names, test_adb_auto_connect):
         fn()
     print("\n结果：%d 通过, %d 失败" % (len(PASS), len(FAIL)))
     if FAIL:

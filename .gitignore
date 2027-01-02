@@ -18,3 +18,7 @@ dist/
 build-sha256.txt
 SmartRoute-*-source.zip
 SmartRoute-v*-win64.exe
+
+# 运行期状态文件（单实例锁 / 当前实例 PID）
+.smartroute.lock
+.smartroute.pid

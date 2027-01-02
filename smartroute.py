@@ -11,11 +11,15 @@
 """
 
 import os
+import re
 import sys
+import html
+import hmac
 import json
 import time
 import base64
 import hashlib
+import mimetypes
 import select
 import socket
 import struct
@@ -27,7 +31,8 @@ import subprocess
 import tempfile
 import traceback
 from pathlib import Path
-from urllib.parse import urlparse, parse_qsl, unquote
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse, parse_qsl, unquote, quote, urlsplit, parse_qs
 import urllib.request
 
 import http.client
@@ -36,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.6.0"
 # 在线更新清单（只检查、只提示；跟着仓库 main 分支的 update.json 走，发新版时改它即可）
 UPDATE_MANIFEST = "https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json"
 
@@ -55,6 +60,8 @@ EN = {
     "● 系统接管中（系统代理被改动过，已自动接回）": "● System proxy active (changed externally, re-applied)",
     "● 系统代理已恢复（程序仍在运行）": "● System proxy restored (app still running)",
     "● 后台运行中（托盘可唤醒）": "● Running in background (click tray icon)",
+    "● 已最小化到任务栏（托盘不可用）": "● Minimized to taskbar (tray unavailable)",
+    "显示面板": "Show Panel",
     "当前出口：": "Exit: ",
     "当前出口：扫描中…": "Exit: scanning…",
     "请求 %d  ·  直连 %d  ·  代理 %d  ·  连接 %d": "Req %d  ·  Direct %d  ·  Proxy %d  ·  Conn %d",
@@ -305,6 +312,137 @@ EN = {
         "This replaces all current settings\n(app/domain rules, upstream, node, subscription, DNS, ...) and takes effect immediately.\n\nCurrent config will be backed up to the 备份 folder.\nContinue?",
     "配置已导入并生效。\n如果多功能订阅的开关状态有变化，请到「多功能订阅」页点「启用」或「停用」。":
         "Config imported and applied.\nIf the Multi-Sub switch changed, go to the Multi-Sub tab and click Enable / Disable.",
+    # —— 文件共享页 ——
+    "文件共享": "File Share",
+    "手机 / 平板连同一 Wi‑Fi，打开地址即可直接下载（免口令）；锁定分享对象后仅它能访问，APK 可直推安装。只在局域网内可见。":
+        "LAN file sharing: phones/tablets/other PCs on the same Wi‑Fi can open the address below and download directly, no PIN needed. Lock a target device and only it can access the share, and APKs can be pushed to it directly. Visible only on your local network.",
+    "开启局域网共享": "Enable LAN sharing",
+    "● 共享服务运行中  ·  端口 %d": "● Sharing on  ·  port %d",
+    "○ 共享服务已停止": "○ Sharing stopped",
+    "未开启 · 打开开关后这里显示访问地址": "Off · turn on to show the share address",
+    "其它网卡地址：": "Other adapters: ",
+    "共享文件夹": "Shared folder",
+    "打开文件夹": "Open Folder",
+    "更换文件夹": "Change Folder",
+    "应用": "Apply",
+    "允许局域网设备上传": "Allow LAN uploads",
+    "访问口令": "Access PIN",
+    "保存": "Save",
+    "共享文件": "Shared Files",
+    "刷新": "Refresh",
+    "文件名": "File name",
+    "大小": "Size",
+    "修改时间": "Modified",
+    "复制地址": "Copy URL",
+    "打开网页": "Open Page",
+    "共 %d 个 · %s": "%d files · %s",
+    "暂无文件": "No files",
+    "下载 %d 次 · 上传 %d 次": "%d downloads · %d uploads",
+    "上传已开启（同一 Wi‑Fi 下知道地址的人都能传文件进来）": "Uploads on (anyone on this Wi‑Fi with the address can send files)",
+    "上传已关闭（局域网设备只能下载）": "Uploads off (LAN devices can only download)",
+    "访问口令：已设置": "Access PIN: set",
+    "访问口令：未设置（同一 Wi‑Fi 下都能访问）": "Access PIN: not set (anyone on this Wi‑Fi can open it)",
+    # —— 文件共享：分享对象（设备锁定） ——
+    "分享对象": "Share target",
+    "扫描局域网设备": "Scan LAN devices",
+    "推送到锁定设备": "Push to locked device",
+    "已发现设备": "Found devices",
+    "（还没扫描 · 可直接在下面填 IP 和名称）": "(not scanned yet · fill in IP and name below)",
+    "IP 地址": "IP address",
+    "设备名称": "Device name",
+    "锁定到此设备": "Lock to this device",
+    "解除锁定": "Unlock",
+    "● 已锁定：%s  ·  %s": "● Locked: %s  ·  %s",
+    "○ 未锁定 · 同一 Wi‑Fi 下所有设备打开地址都能直接访问":
+        "○ Unlocked · any device on this Wi‑Fi can open the page",
+    "点「扫描局域网设备」从列表里选中即可锁定（也可以直接填 IP 和名称），锁定后只有它能访问、APK 可直接推送安装。":
+        "Click Scan LAN devices and pick one to lock it (or type IP and name); then only it can open the page and APKs can be pushed to it directly.",
+    "仅这台设备能访问（免口令）；选中文件（或双击 APK）点「推送到锁定设备」：APK 直接安装，其他文件进手机「下载」目录。":
+        "Only this device can open the page (no PIN). Select a file (or double-click an APK) and click Push to locked device: APKs are installed directly, other files go to the phone's Download folder.",
+    "正在扫描… %d/%d": "Scanning… %d/%d",
+    "选择一台设备（共 %d 台）": "Pick a device (%d found)",
+    "没有发现设备 · 可直接填写 IP 和名称": "No devices found · fill in IP and name manually",
+    "上传已开启（仅锁定的设备可传回文件）": "Uploads on (only the locked device can send files)",
+    "上传已关闭（设备只能下载）": "Uploads off (devices can only download)",
+    "已锁定到「%s」%s（其他设备访问会被拒绝）":
+        "Locked to \"%s\" %s (other devices are rejected)",
+    "锁定生效时口令不参与校验（锁定设备免口令）":
+        "PIN is ignored while locked (the locked device needs no PIN)",
+    "不需要口令：同一 Wi‑Fi 下打开地址即可直接下载":
+        "No PIN needed: anyone on this Wi‑Fi can open the address and download",
+    "设备": "Device",
+    "安装 APK 到「%s」": "Install APK to \"%s\"",
+    "把 %s 安装到 %s（%s）": "Install %s on %s (%s)",
+    "手机需开启「开发者选项 → 无线调试」，并和电脑在同一个 Wi‑Fi。":
+        "Enable Developer options → Wireless debugging on the phone, on the same Wi‑Fi as this PC.",
+    "ADB 状态：检测中…": "ADB: checking…",
+    "① 首次连接（Android 11+）：手机「无线调试 → 使用配对码配对设备」":
+        "① First time (Android 11+): phone Wireless debugging → Pair device with pairing code",
+    "配对端口": "Pair port",
+    "配对码": "Pair code",
+    "配对": "Pair",
+    "② 连接设备：填手机「无线调试」页显示的端口（旧设备默认 5555）":
+        "② Connect: enter the port shown on the phone's Wireless debugging page (5555 for older devices)",
+    "端口": "Port",
+    "连接设备": "Connect",
+    "开始安装": "Install now",
+    "关闭": "Close",
+    "发送文件": "Send file",
+    "发送文件到「%s」": "Send file to \"%s\"",
+    "把 %s 发送到 %s（%s）的「下载」文件夹": "Send %s to %s (%s) → Download folder",
+    "正在安装 %s …": "Installing %s …",
+    "正在发送 %s …": "Sending %s …",
+    "安装成功 ✓": "Installed ✓",
+    "发送成功 ✓": "Sent ✓",
+    "安装失败": "Install failed",
+    "发送失败": "Send failed",
+    "安装完成": "Install complete",
+    "发送完成": "Sent",
+    "已把「%s」安装到 %s（%s）。": "Installed \"%s\" on %s (%s).",
+    "已把「%s」发送到 %s（%s）的 Download 文件夹。": "Sent \"%s\" to %s (%s) → Download folder.",
+    "APK 已推送到 %s（%s）：%s": "APK pushed to %s (%s): %s",
+    "文件已推送到 %s（%s）：%s": "File pushed to %s (%s): %s",
+    "APK 推送安装失败：%s": "APK push install failed: %s",
+    "文件推送失败：%s": "File push failed: %s",
+    # —— 推送对话框（自动连接 / 安装或只发送） ——
+    "把 %s 发到 %s（%s）": "Send %s to %s (%s)",
+    "安装到手机，还是只发送到手机？选一个就行":
+        "Install on the phone, or just send the file? Pick one",
+    "安装到手机": "Install on phone",
+    "只发送到手机": "Send file only",
+    "发送到手机": "Send to phone",
+    "正在自动查找手机并连接…": "Finding the phone and connecting…",
+    "还没配对过：手机「开发者选项 → 无线调试 → 使用配对码配对设备」":
+        "Not paired yet: phone Developer options → Wireless debugging → Pair device with pairing code",
+    "6 位配对码": "6-digit code",
+    "配对并继续": "Pair & continue",
+    "手动填端口": "Enter ports manually",
+    "连接端口": "Connect port",
+    "已连接：%s": "Connected: %s",
+    "发现无线调试端口：%s": "Wireless debugging port found: %s",
+    "发现配对端口：%s（手机配对弹窗开着）": "Pairing port found: %s (phone pairing dialog is open)",
+    "设备未授权：请在手机上点「允许」，再点一次按钮":
+        "Device unauthorized: tap Allow on the phone, then click the button again",
+    "手机还没和电脑配对过：在手机上点「使用配对码配对设备」，把弹窗里的 6 位配对码填进来":
+        "Not paired with this PC yet: on the phone tap \"Pair device with pairing code\" and enter the 6-digit code shown there",
+    "正在配对…": "Pairing…",
+    "配对失败：": "Pairing failed: ",
+    "请检查配对码": "check the pairing code",
+    "配对成功 ✓ 正在连接…": "Paired ✓ connecting…",
+    "配对成功，但连接失败：确认手机「无线调试」还开着，再点一次操作按钮":
+        "Paired, but could not connect: make sure Wireless debugging is still on, then click the action button again",
+    "已发送到手机 ✓": "Sent to phone ✓",
+    "请填写手机上显示的 6 位配对码": "Enter the 6-digit pairing code shown on the phone",
+    # —— 文件共享页：折叠区（设置 / 分享对象） ——
+    "设置": "Settings",
+    "端口 %d": "Port %d",
+    "口令": "PIN",
+    "上传": "Uploads",
+    "文件夹": "Folder",
+    "开": "on",
+    "关": "off",
+    "允许上传": "Allow uploads",
+    "+ 添加文件": "+ Add Files",
 }
 
 
@@ -370,6 +508,7 @@ PROXY_BACKUP_PATH = BASE / ".smartroute_proxy_backup.json"
 BACKUP_DIR = BASE / "备份"              # 只放配置快照 rules_*.json
 ICON_NAME = "smartroute.ico"
 INSTANCE_LOCK_PATH = BASE / ".smartroute.lock"
+INSTANCE_PID_PATH = BASE / ".smartroute.pid"
 _INSTANCE_LOCK_HANDLE = None
 
 
@@ -401,9 +540,40 @@ def acquire_instance_lock():
                 handle.close()
                 return False
         _INSTANCE_LOCK_HANDLE = handle
+        # 记下当前实例 PID：后启动的实例据此区分「新版（可唤醒）」和「旧版（没有唤醒通道）」
+        try:
+            INSTANCE_PID_PATH.write_text(str(os.getpid()), encoding="ascii")
+        except Exception:
+            pass
         return True
     except Exception as e:
         log("单实例锁创建失败：%s" % e, "错误")
+        return False
+
+
+def _read_instance_pid():
+    try:
+        return int(INSTANCE_PID_PATH.read_text(encoding="ascii").strip())
+    except Exception:
+        return 0
+
+
+def _pid_alive(pid):
+    """PID 对应进程是否还活着（用于排除残留的旧 PID 文件）"""
+    if not IS_WIN or not pid:
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        k32.CloseHandle(h)
+        return True
+    except Exception:
         return False
 
 
@@ -1844,6 +2014,53 @@ def _show_startup_message(text, title="SmartRoute 无法启动"):
         print(text)
     except Exception:
         pass
+
+
+_WAKE_MSG_NAME = "SmartRouteShowWindow"
+_wake_msg_id = [0]
+
+
+def _register_window_message(name):
+    """注册跨进程一致的窗口消息 ID（同名返回同一个值）；失败返回 0"""
+    if not IS_WIN:
+        return 0
+    try:
+        u = ctypes.windll.user32
+        u.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        u.RegisterWindowMessageW.restype = wintypes.UINT
+        return int(u.RegisterWindowMessageW(str(name)) or 0)
+    except Exception:
+        return 0
+
+
+def _wake_message_id():
+    if not _wake_msg_id[0]:
+        _wake_msg_id[0] = _register_window_message(_WAKE_MSG_NAME)
+    return _wake_msg_id[0]
+
+
+def wake_existing_instance():
+    """已有实例在运行时，通知它把主窗口显示出来（而不是让新进程静默退出）。
+    旧版本实例没有处理这条消息，通知会落空。"""
+    if not IS_WIN:
+        return False
+    msg = _wake_message_id()
+    if not msg:
+        return False
+    try:
+        u = ctypes.windll.user32
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                   wintypes.WPARAM, wintypes.LPARAM]
+        u.PostMessageW.restype = wintypes.BOOL
+        posted = False
+        # 已有实例刚启动、窗口过程还没装好时前几次通知会丢，短时间内多发几次
+        for _ in range(8):
+            if u.PostMessageW(0xFFFF, msg, 0, 0):  # HWND_BROADCAST
+                posted = True
+            time.sleep(0.2)
+        return posted
+    except Exception:
+        return False
 
 
 def _is_self(host, port):
@@ -3864,6 +4081,10 @@ def factory_reset():
         stop_core()
     except Exception:
         pass
+    try:
+        stop_share_server()
+    except Exception:
+        pass
 
     # 这条只为了让界面日志页显示结果：日志目录随后会被整个删掉，磁盘上不留痕
     log("恢复出厂设置：配置、日志、备份已清空，节点需要重新解析启用", "警告")
@@ -4201,7 +4422,7 @@ def validate_import_config(data):
     rules = data.get("rules") if isinstance(data.get("rules"), dict) else data
     if not isinstance(rules, dict):
         raise ValueError("找不到配置内容")
-    keys = ("process_rules", "domain_rules", "upstream", "core", "listen", "default")
+    keys = ("process_rules", "domain_rules", "upstream", "core", "listen", "default", "share")
     if not any(k in rules for k in keys):
         raise ValueError("这不像 SmartRoute 的配置（找不到规则 / 上游 / 节点等字段）")
     if "process_rules" in rules and not isinstance(rules["process_rules"], dict):
@@ -5035,41 +5256,3427 @@ class PACHandler(BaseHTTPRequestHandler):
 
 
 # ============================================================
-# 托盘（纯系统 API，无第三方依赖）
+# 局域网文件共享（手机 / 平板 / 局域网电脑，浏览器直接互传）
+#   - 服务只监听 0.0.0.0:<端口>，只在当前局域网可见，不经过外网
+#   - 网页端自带文件列表、搜索、下载（支持分段续传）、拖拽上传进度
+#   - 可选访问口令（Cookie 鉴权），可选是否允许上传
 # ============================================================
-class TrayIcon:
-    def __init__(self, hwnd, icon_path, on_show, on_exit):
-        self.hwnd = hwnd
-        self.on_show = on_show
-        self.on_exit = on_exit
-        self.hicon = None
-        self.notify = None
-        if not IS_WIN:
+DEFAULT_SHARE_PORT = 8666
+SHARE_SERVER = None
+SHARE_PORT = DEFAULT_SHARE_PORT
+SHARE_STATS = {"downloads": 0, "uploads": 0, "sent": 0, "recv": 0, "started": 0}
+SHARE_STATS_LOCK = threading.Lock()
+SHARE_REV = [0]          # 文件列表版本号：上传 / 添加 / 删除后 +1，界面据此自动刷新
+SHARE_MAX_UPLOAD = 16 * 1024 * 1024 * 1024   # 单文件上限 16 GB
+
+
+def share_cfg():
+    """局域网文件共享配置（rules.json 的 share 段）"""
+    s = RULES.get("share")
+    if not isinstance(s, dict):
+        s = {}
+        RULES["share"] = s
+    s.setdefault("enabled", False)
+    s.setdefault("port", DEFAULT_SHARE_PORT)
+    s.setdefault("dir", "")
+    s.setdefault("allow_upload", False)
+    s.setdefault("pin", "")
+    return s
+
+
+def share_dir():
+    """共享文件夹（没设置就用程序目录下的「共享文件」，不存在时自动创建）"""
+    raw = str(share_cfg().get("dir") or "").strip()
+    d = Path(raw) if raw else (BASE / "共享文件")
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def share_port():
+    try:
+        p = int(share_cfg().get("port") or DEFAULT_SHARE_PORT)
+    except Exception:
+        return DEFAULT_SHARE_PORT
+    return p if 1 <= p <= 65535 else DEFAULT_SHARE_PORT
+
+
+def _fmt_size(n):
+    """字节数转成易读的大小（B / KB / MB / GB / TB）"""
+    try:
+        v = float(n)
+    except Exception:
+        return "0 B"
+    if v < 1024:
+        return "%d B" % int(v)
+    for unit in ("KB", "MB", "GB", "TB"):
+        v /= 1024.0
+        if v < 1024 or unit == "TB":
+            return ("%.0f %s" if v >= 100 else "%.1f %s") % (v, unit)
+    return "%.1f TB" % v
+
+
+def lan_ipv4s():
+    """本机可供局域网其它设备访问的 IPv4 地址，最常见的排前面"""
+    ips = []
+    # 1) UDP 套接字 connect 不真正发包，只让系统选出默认出口网卡地址
+    for target in ("10.255.255.255", "192.168.1.1", "8.8.8.8"):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.2)
+            s.connect((target, 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                ips.append(ip)
+        except Exception:
+            pass
+        finally:
+            try:
+                if s is not None:
+                    s.close()
+            except Exception:
+                pass
+    # 2) 主机名反查，把多网卡（有线 / 无线 / 热点）的地址都收进来
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if (ip and not ip.startswith("127.") and not ip.startswith("169.254.")
+                    and ip not in ips):
+                ips.append(ip)
+    except Exception:
+        pass
+
+    def _rank(ip):
+        if ip.startswith("192.168."):
+            return 0
+        if ip.startswith("10."):
+            return 1
+        if ip.startswith("172."):
+            return 2
+        return 3
+
+    ips.sort(key=_rank)
+    return ips
+
+
+def share_urls(port=None):
+    """网页访问地址列表（第一项是首选地址；没有任何局域网地址时退回本机回环）"""
+    if port is None:
+        port = share_port()
+        srv = globals().get("SHARE_SERVER")
+        if srv is not None:
+            try:
+                port = int(srv.server_address[1])
+            except Exception:
+                pass
+    ips = lan_ipv4s()
+    if not ips:
+        return ["http://127.0.0.1:%d/" % port]
+    return ["http://%s:%d/" % (ip, port) for ip in ips]
+
+
+def share_files(root=None):
+    """列出共享文件夹里的文件（只列当前这一层，跳过隐藏文件和上传临时文件）"""
+    d = Path(root) if root is not None else share_dir()
+    out = []
+    try:
+        with os.scandir(str(d)) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                out.append({"name": name, "size": int(st.st_size), "mtime": st.st_mtime})
+    except Exception:
+        pass
+    out.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+    return out
+
+
+def _share_safe_name(name):
+    """上传文件名清洗：只保留最后一段，去掉控制字符 / Windows 非法字符 / 保留设备名"""
+    s = str(name or "").replace("\\", "/").split("/")[-1].strip()
+    s = "".join(ch for ch in s if ord(ch) >= 32 and ch not in '<>:"|?*')
+    s = s.rstrip(". ")
+    if not s or s in (".", ".."):
+        return ""
+    stem, ext = os.path.splitext(s)
+    if len(stem) > 150:
+        stem = stem[:150]
+    s = stem + ext[:24]
+    base = (stem or "file").upper()
+    if base in ("CON", "PRN", "AUX", "NUL") or (
+            len(base) == 4 and base[:3] in ("COM", "LPT") and base[3].isdigit()):
+        s = "_" + s
+    return s
+
+
+def _share_unique_path(directory, name):
+    """同名文件自动编号：报告.pdf → 报告 (1).pdf"""
+    d = Path(directory)
+    stem, ext = os.path.splitext(name)
+    target = d / name
+    n = 1
+    while target.exists():
+        target = d / ("%s (%d)%s" % (stem, n, ext))
+        n += 1
+    return target
+
+
+def _share_bump(key, amount=1):
+    with SHARE_STATS_LOCK:
+        SHARE_STATS[key] = SHARE_STATS.get(key, 0) + int(amount)
+
+
+def _share_token(pin):
+    """口令对应的 Cookie 令牌（改口令后旧令牌立即失效）"""
+    return hashlib.sha256(("smartroute-file-share:" + str(pin)).encode("utf-8")).hexdigest()[:32]
+
+
+# ---------- 分享对象：按 IP + 名称锁定设备（无需口令的直接分享） ----------
+def _valid_ipv4(text):
+    try:
+        ipaddress.IPv4Address(str(text).strip())
+        return True
+    except Exception:
+        return False
+
+
+def share_device():
+    """分享对象设置：{"locked", "ip", "name", "brand", "kind", "adb_port"}（rules.json 的 share.device）"""
+    s = share_cfg()
+    d = s.get("device")
+    if not isinstance(d, dict):
+        d = {}
+        s["device"] = d
+    d.setdefault("locked", False)
+    d.setdefault("ip", "")
+    d.setdefault("name", "")
+    d.setdefault("brand", "")
+    d.setdefault("kind", "")
+    d.setdefault("adb_port", 0)
+    return d
+
+
+def share_device_ip():
+    """当前锁定的设备 IP；未锁定或 IP 无效时返回空串"""
+    d = share_device()
+    if not d.get("locked"):
+        return ""
+    ip = str(d.get("ip") or "").strip()
+    return ip if _valid_ipv4(ip) else ""
+
+
+def share_device_name():
+    """锁定的设备显示名：真名 > 品牌设备（如「小米设备」）> 设备 + IP 尾段"""
+    d = share_device()
+    return share_device_label(d.get("name"), d.get("brand"), d.get("kind"), d.get("ip"))
+
+
+# 一加机型代码 -> 叫得响的名字（UA 里只有 KB2000 这类代号时翻译成「一加 8T」）
+_MODEL_NAMES = {
+    "AC2001": "一加 Nord", "AC2003": "一加 Nord", "BE2011": "一加 Nord N100", "BE2012": "一加 Nord N100",
+    "BE2013": "一加 Nord N100", "BE2015": "一加 Nord N100", "BE2025": "一加 Nord N10", "BE2026": "一加 Nord N10",
+    "BE2028": "一加 Nord N10", "BE2029": "一加 Nord N10", "CPH2381": "一加 Nord CE 2 Lite", "CPH2389": "一加 Nord N300",
+    "CPH2399": "一加 Nord 2T", "CPH2401": "一加 Nord 2T", "CPH2409": "一加 Nord CE 2 Lite", "CPH2411": "一加 10R Endurance",
+    "CPH2413": "一加 10T", "CPH2415": "一加 10T", "CPH2417": "一加 10T", "CPH2419": "一加 10T",
+    "CPH2423": "一加 10R", "CPH2447": "一加 11", "CPH2449": "一加 11", "CPH2451": "一加 11",
+    "CPH2459": "一加 Nord N20", "CPH2465": "一加 Nord CE 3 Lite", "CPH2467": "一加 Nord CE 3 Lite", "CPH2469": "一加 Nord 20 SE",
+    "CPH2487": "一加 11R", "CPH2491": "一加 Nord 3", "CPH2493": "一加 Nord 3", "CPH2513": "一加 Nord N30",
+    "CPH2515": "一加 Nord N30", "CPH2551": "一加 Open", "CPH2569": "一加 Nord CE 3", "CPH2573": "一加 12",
+    "CPH2581": "一加 12", "CPH2583": "一加 12", "CPH2585": "一加 12R", "CPH2605": "一加 Nord N30 SE",
+    "CPH2609": "一加 12R", "CPH2611": "一加 12R", "CPH2613": "一加 Nord CE 4", "CPH2619": "一加 Nord CE 4 Lite",
+    "CPH2621": "一加 Nord CE 4 Lite", "CPH2645": "一加 13R", "CPH2647": "一加 13R", "CPH2649": "一加 13",
+    "CPH2653": "一加 13", "CPH2655": "一加 13", "CPH2661": "一加 Nord 4", "CPH2663": "一加 Nord 4",
+    "CPH2691": "一加 13R", "CPH2707": "一加 Nord 5", "CPH2709": "一加 Nord 5", "CPH2717": "一加 Nord CE 5",
+    "CPH2719": "一加 Nord CE 5", "CPH2723": "一加 13s", "DE2117": "一加 Nord N200", "DE2118": "一加 Nord N200",
+    "DN2101": "一加 Nord 2", "DN2103": "一加 Nord 2", "EB2101": "一加 Nord CE", "EB2103": "一加 Nord CE",
+    "GM1900": "一加 7", "GM1901": "一加 7", "GM1903": "一加 7", "GM1905": "一加 7",
+    "GM1910": "一加 7 Pro", "GM1911": "一加 7 Pro", "GM1913": "一加 7 Pro", "GM1915": "一加 7 Pro",
+    "GM1917": "一加 7 Pro", "GM1920": "一加 7 Pro 5G", "GM1925": "一加 7 Pro 5G", "GN2200": "一加 Nord N20",
+    "HD1900": "一加 7T", "HD1901": "一加 7T", "HD1903": "一加 7T", "HD1905": "一加 7T",
+    "HD1907": "一加 7T", "HD1910": "一加 7T Pro", "HD1911": "一加 7T Pro", "HD1913": "一加 7T Pro",
+    "HD1925": "一加 7T Pro 5G", "IN2010": "一加 8", "IN2011": "一加 8", "IN2013": "一加 8",
+    "IN2015": "一加 8", "IN2017": "一加 8", "IN2019": "一加 8", "IN2020": "一加 8 Pro",
+    "IN2021": "一加 8 Pro", "IN2023": "一加 8 Pro", "IN2025": "一加 8 Pro", "IV2201": "一加 Nord CE 2",
+    "KB2000": "一加 8T", "KB2001": "一加 8T", "KB2003": "一加 8T", "KB2005": "一加 8T",
+    "KB2007": "一加 8T+", "LE2100": "一加 9R", "LE2101": "一加 9R", "LE2110": "一加 9",
+    "LE2111": "一加 9", "LE2113": "一加 9", "LE2115": "一加 9", "LE2117": "一加 9",
+    "LE2119": "一加 9", "LE2120": "一加 9 Pro", "LE2121": "一加 9 Pro", "LE2123": "一加 9 Pro",
+    "LE2125": "一加 9 Pro", "LE2127": "一加 9 Pro", "MT2110": "一加 9RT", "MT2111": "一加 9RT",
+    "NE2210": "一加 10 Pro", "NE2211": "一加 10 Pro", "NE2213": "一加 10 Pro", "NE2215": "一加 10 Pro",
+    "NE2217": "一加 10 Pro", "ONE A0001": "一加 1", "ONE A1001": "一加 1", "ONE A2001": "一加 2",
+    "ONE A2003": "一加 2", "ONE A2005": "一加 2", "ONE E1000": "一加 X", "ONE E1001": "一加 X",
+    "ONE E1003": "一加 X", "ONE E1005": "一加 X", "ONEPLUS A3000": "一加 3", "ONEPLUS A3003": "一加 3",
+    "ONEPLUS A3010": "一加 3T", "ONEPLUS A3013": "一加 3T", "ONEPLUS A5000": "一加 5", "ONEPLUS A5010": "一加 5T",
+    "ONEPLUS A6000": "一加 6", "ONEPLUS A6003": "一加 6", "ONEPLUS A6010": "一加 6T", "ONEPLUS A6013": "一加 6T",
+    "OPBBE221": "一加 Nord Watch", "OPD2203": "一加 Pad (2023)", "OPD2304": "一加 Pad Go LTE", "OPD2305": "一加 Pad Go Wi-Fi",
+    "OPD2403": "一加 Pad 2", "OPD2404": "一加 Pad Pro", "OPD2407": "一加 Pad (2024)", "OPD2413": "一加 Pad 2 Pro",
+    "OPD2415": "一加 Pad 3", "OPWW234": "一加 Watch 2 (China)", "OPWWE231": "一加 Watch 2 (Global)", "OPWWE234": "一加 Watch 2R",
+    "OPWWE251": "一加 Watch 3 (Global)", "PGKM10": "一加 Ace", "PGP110": "一加 Ace Pro", "PGZ110": "一加 Ace Race",
+    "PHB110": "一加 11", "PHK110": "一加 Ace 2", "PHP110": "一加 Ace 2V", "PJA110": "一加 Ace 2 Pro",
+    "PJD110": "一加 12", "PJE110": "一加 Ace 3", "PJF110": "一加 Ace 3V", "PJX110": "一加 Ace 3 Pro",
+    "PJZ110": "一加 13", "PKG110": "一加 Ace 5", "PKR110": "一加 Ace 5 Pro", "PKX110": "一加 13T",
+    "PLC110": "一加 Ace 5 Ultra", "PLF110": "一加 Ace 5 Race", "W101IN": "一加 Band", "W301CN": "一加 Watch",
+    "W301GB": "一加 Watch", "W501CN": "一加 Watch Cobalt Limited Edition (China)",
+}
+
+
+def _model_display(code):
+    """把 UA 里的机型代码翻成叫得响的名字（如 KB2000 -> 一加 8T；英文界面 OnePlus 8T）"""
+    code = str(code or "").strip().upper()
+    name = _MODEL_NAMES.get(code, "")
+    if not name:
+        return ""
+    if LANG[0] == "en" and name.startswith("一加"):
+        return "OnePlus" + name[2:]
+    return name
+
+
+def parse_device_ua(ua):
+    """从浏览器 User-Agent 里认出设备称呼，用于给设备自动起名"""
+    ua = str(ua or "")
+    if not ua:
+        return ""
+    low = ua.lower()
+    harmony = ("harmonyos" in low or "openharmony" in low)
+    m = re.search(r"android\s+([0-9.]+)\s*;\s*([^;)]+)", ua, re.I)
+    model, ver, frozen = "", "", False
+    if m:
+        ver = m.group(1).strip()
+        cand = re.sub(r"\s*build/.*$", "", m.group(2), flags=re.I).strip()
+        cu = cand.upper()
+        if cand and cu not in ("K", "WV", "MOBILE", "U", "W", "WIFI", "TABLET"):
+            model = cand[:32]
+        elif cu == "K":
+            # 新版 Chrome 精简 UA：机型被抹成 K、Android 版本固定写 10，只剩「是台安卓手机」这个信息
+            frozen = True
+    if harmony:
+        if model:
+            return "%s · 鸿蒙" % (_model_display(model) or model)
+        return "HarmonyOS device" if LANG[0] == "en" else "鸿蒙设备"
+    if model:
+        return "%s · Android %s" % (_model_display(model) or model, ver)
+    if m:
+        if frozen or (ver == "10" and "chrome/" in low):
+            return "Android phone" if LANG[0] == "en" else "安卓手机"
+        return "Android %s" % ver
+    if "iphone" in low:
+        return "iPhone"
+    if "ipad" in low:
+        return "iPad"
+    if "windows" in low:
+        return "Windows 电脑"
+    if "macintosh" in low or "mac os x" in low:
+        return "Mac"
+    if "linux" in low:
+        return "Linux 电脑"
+    return ""
+
+
+def _ua_rank(name):
+    """UA 识别名的具体程度：0 空 / 1 泛化（安卓手机、Windows 电脑）/ 2 具体型号"""
+    name = str(name or "").strip()
+    if not name:
+        return 0
+    return 2 if _ua_name_specific(name) else 1
+
+
+def _better_ua_name(old, new):
+    """同一台设备先后报来两个 UA 名：留更具体的那个（同级别用新的）"""
+    old, new = str(old or "").strip(), str(new or "").strip()
+    if not new:
+        return old
+    if not old:
+        return new
+    return new if _ua_rank(new) >= _ua_rank(old) else old
+
+
+def share_seen():
+    """最近访问过分享页的设备识别名：{ip: 名字}（rules.json 的 share.seen）"""
+    s = share_cfg()
+    d = s.get("seen")
+    if not isinstance(d, dict):
+        d = {}
+        s["seen"] = d
+    return d
+
+
+def share_seen_mac():
+    """按 MAC 记的来访设备识别名：{mac: 名字}（手机随机 MAC 在同一 Wi‑Fi 下不变，IP 变了也认得出）"""
+    s = share_cfg()
+    d = s.get("seen_mac")
+    if not isinstance(d, dict):
+        d = {}
+        s["seen_mac"] = d
+    return d
+
+
+def record_share_visitor(ip, ua):
+    """设备打开分享页时记下它 UA 里的型号名（扫描时即使连不上 adb 也能显示名字）。
+    泛化名（安卓手机 / Windows 电脑）不会盖掉之前记下的具体型号。"""
+    ip = str(ip or "").strip()
+    nm = parse_device_ua(ua)
+    if not ip or not nm:
+        return ""
+    seen = share_seen()
+    best = _better_ua_name(seen.get(ip, ""), nm)
+    changed = False
+    if seen.get(ip) != best:
+        seen[ip] = best[:40]
+        while len(seen) > 80:
+            seen.pop(next(iter(seen)), None)
+        changed = True
+    try:
+        mac = str(_arp_table().get(ip, "") or "").strip().lower()
+    except Exception:
+        mac = ""
+    if mac:
+        sm = share_seen_mac()
+        best_mac = _better_ua_name(sm.get(mac, ""), nm)
+        if sm.get(mac) != best_mac:
+            sm[mac] = best_mac[:40]
+            while len(sm) > 80:
+                sm.pop(next(iter(sm)), None)
+            changed = True
+    if changed:
+        save_rules_quiet()
+    return best[:40]
+
+
+def share_ip_allowed(ip, local_ips=None):
+    """来源 IP 能不能访问共享：未锁定全部放行；锁定后只有锁定设备 + 本机放行"""
+    locked = share_device_ip()
+    if not locked:
+        return True
+    ip = str(ip or "").strip()
+    if not ip:
+        return False
+    if ip == locked:
+        return True
+    if ip.startswith("127.") or ip in ("::1", "localhost"):
+        return True
+    if local_ips is None:
+        local_ips = lan_ipv4s()
+    return ip in local_ips
+
+
+def set_share_lock(ip, name="", adb_port=0, brand="", kind=""):
+    """把分享对象锁定到指定设备（IP + 名称/品牌/类型）；IP 不合法抛 ValueError"""
+    ip = str(ip or "").strip()
+    if not _valid_ipv4(ip) or ip.startswith("127.") or ip.startswith("0."):
+        raise ValueError("IP 地址格式不对（请填写局域网地址，例如 192.168.1.23）")
+    d = share_device()
+    d["locked"] = True
+    d["ip"] = ip
+    d["name"] = str(name or "").strip()[:40]
+    d["brand"] = str(brand or "").strip()[:20]
+    d["kind"] = str(kind or "").strip()[:12]
+    try:
+        d["adb_port"] = int(adb_port) if adb_port else 0
+    except Exception:
+        d["adb_port"] = 0
+    return d
+
+
+def clear_share_lock():
+    d = share_device()
+    d["locked"] = False
+    d["ip"] = ""
+    d["name"] = ""
+    d["brand"] = ""
+    d["kind"] = ""
+    d["adb_port"] = 0
+    return d
+
+
+# 常见品牌 MAC 前缀（IEEE OUI，取自 Wireshark manuf），扫不出名字时用来兜底显示「小米设备」等
+_OUI_GROUPS = {
+    "一加": (
+        "2ca7ef 30bb7d 4801c5 487412 4c4fee 5c17cf 64a2f9 6c6016 78edbc 7cf0e5 8c64a2 94652d "
+        "946a7c 9809cf a091a2 ac5fea acc048 acd618 c0eefb d0497c e44122 "
+    ),
+    "realme": (
+        "0c9043 0ce67c 1082d7 10f605 1cd107 20cd6e 4044fd 444687 448c00 480286 489be0 549a8f "
+        "5885a2 5885e9 5ca06c 60c7be 64ca80 702804 705e55 7cb073 7cfad6 802a13 80b82a 80e769 "
+        "84e9c1 88ae35 8c938b 90df7d 948ac6 98acef 9c6b72 a4ccb9 a4cf03 a8ef5f ac3971 acc9ff "
+        "b06e72 b0a187 b43161 b4b650 b88f27 bc2def c04327 c4df39 c816da c89bd7 c8a4cd d028ba "
+        "d05afd d097fe d47a97 d4d7cf e04c12 e46a35 e48c73 e4b503 f0625a f4d7e4 f85e0b f8ad24 "
+        "fc07cd fc2a46 fcd202 fcd96b "
+    ),
+    "OPPO": (
+        "0022de 00cae0 042405 04dbd9 084acf 08dd03 0c938f 0cbd75 1016b1 1071fa 14472d 145cda "
+        "145e69 149bf3 14c697 18d0c5 18d717 1c0219 1c427d 1c48ce 1c77f6 1cc3eb 1cddea 2064cb "
+        "206d9a 20826a 2406aa 24753a 2475b3 2479f3 2c5bb8 2c5d34 2ca9f0 2cfc8b 301aba 304f00 "
+        "306df9 307f10 308454 30e7bc 34479a 38295a 386f6b 388abe 38e563 3c32b9 3c75de 3cf591 "
+        "408c1f 40b607 440444 4466fc 44aeab 44feef 4829d6 483543 4877bd 4883b4 489507 48c461 "
+        "4c189a 4c1a3d 4c50f1 4c6f9c 4c92d2 4ceaae 50056e 5029f5 503cea 50874d 540e58 541fcd "
+        "5464bc 546706 5843ab 587a6a 58c6f0 58d697 5c1648 5c666c 6007c4 602101 60d4e9 6885a4 "
+        "68fcb6 6c5c14 6cd71f 70dda8 748669 748fbf 74d558 74e147 74ef4b 7836cc 786cab 7c6b9c "
+        "7c90e9 846fce 8803e9 885a06 88684b 88d50c 8c0ee3 8c3401 909412 9454ce 9497ae 94d029 "
+        "986f60 9c0cdf 9c5f5a 9c7403 9caa5d 9cf531 9cfb77 a01217 a09347 a0941a a40f98 a41232 "
+        "a43d78 a4c939 a4f05e a81b5a a888ce a89892 a8c56f ac45ca ac7352 ac764c ac7a94 acc4bd "
+        "b04692 b0aa36 b0b5c3 b0c952 b0f079 b4205b b457e6 b49a7d b4a5ac b4cb57 b83765 b8c74a "
+        "b8c9b5 bc3aea bc64d9 bce8fa c02e25 c02fcd c09f05 c0ede5 c440f6 c4e1a1 c4e39f c4fe5b "
+        "c8f230 cc2d83 cc98ef d020dd d41a3f d4503f d467d3 d4bafa d81edd d860c5 dc5583 dc6dcd "
+        "dca956 dcb4ca e0426d e40cfd e433ae e44097 e44790 e4936a e4c483 e4e26c e868b1 e8bba8 "
+        "ec01ee ec2f90 ec51bc ecf342 f06728 f06d78 f079e8 f4d620 f80c9a f8c4ae f8c4fa fc041c "
+        "fca5d0 "
+    ),
+    "vivo": (
+        "009cc0 041fb8 0823b2 087f98 08b3af 08fa79 0c20d3 0c6046 101212 10bc97 10f681 14dd9c "
+        "1802ae 180403 18e29f 18e777 1c112f 1c7a43 1c7acf 1cbab8 1cda27 20311c 203b69 205d47 "
+        "206bd5 207454 20a366 20e46f 20f77c 242361 2482ca 283166 28a53f 28be43 28d555 28faa0 "
+        "2c4881 2c9d65 2cffee 3041db 309435 30afce 340557 341530 34e911 38384b 3839cd 386ea2 "
+        "3c86d1 3ca2c3 3ca348 3ca581 3ca616 3ca80a 3cb6b7 3cffdd 4045a0 405846 444a4c 449ef9 "
+        "44fb76 488764 488ae8 4c9992 4cc00a 50e7b7 540e2d 541149 5419c8 5c1cb9 6091f3 642c0f "
+        "64447b 64ec65 68628a 6c1ed7 6c24a6 6c40e8 6cc36a 6cd199 6cd94c 70357b 7047e9 70788b "
+        "708f47 70b7aa 70d923 743357 7478de 74c530 7834fd 7cc518 808a8b 80bf21 88548e 886ab1 "
+        "88f7bf 8c49b6 8c6794 8cdf2c 8ce042 904c02 90adf7 90c54a 90d473 94147a 9431cb 946372 "
+        "982f86 987ee3 98c8b8 9c8281 9ca5c0 9ce82b 9cfbd5 a022de a490ce a80556 a81306 a86f36 "
+        "ac401e b03366 b40fb3 b46e10 b49d6b b80716 b8d43e bc239f bc2f3d bc3ecb bc9829 c04754 "
+        "c46699 c4abb2 cc812a d096ea d09cae d463de d498b9 d4bbc8 d4cbcc d4ecab d80e29 d84a83 "
+        "d8a315 dc1ac5 dc2d04 dc31d1 dc8c1b e013b5 e0ddc0 e441d4 e45768 e45aa2 e49652 e4f1d4 "
+        "ec2150 ec7d11 ecdf3a f01b6c f42981 f463fc f470ab f4b7b3 f4bbc7 f834e5 f8e7a0 fc1a11 "
+        "fc1d2a fcabd0 fcbe7b "
+    ),
+    "荣耀": (
+        "00a307 047975 0884fb 08e021 0cb789 0cb983 1461a4 1cc992 2004f3 24aecc 281293 2844f4 "
+        "2cb301 344a86 3486da 386504 40d4f6 449046 48bda7 48c1ee 48fae8 504877 54eae1 60d4af "
+        "60f04d 6858a0 68a7b4 68f0b5 70a6bd 70a703 745c2e 782f02 78e61c 802af6 84016e 84a1b7 "
+        "90ffd6 9432c1 94f6f2 989e85 98bedc 9c0567 9cea97 a06974 a09a0c a0fb83 a8ed69 ace606 "
+        "b08101 b4b853 b80c68 b8b1ea bc0023 bc5e91 c0280b c05724 c89bad cc6200 ccfa95 d8ad49 "
+        "dca281 e42761 ec5382 ec6488 f4a9a7 fc8417 "
+    ),
+    "华为": (
+        "001882 001e10 0022a1 002568 00259e 002ec7 0034fe 003de1 003ec4 00464b 004b0d 004f1a "
+        "00566d 005a13 006151 006619 00664b 00682b 006b6f 008320 008a55 0094ec 00991d 009acd "
+        "00a45f 00a91d 00add5 00bb1c 00be3b 00cc05 00d8a2 00e0fc 00e12f 00e406 00f5fd 00f7ad "
+        "00f81c 00f952 04021f 041471 041892 0425c5 042758 04331f 043389 04495d 044a6c 044bb1 "
+        "044f4c 0455b8 0463d0 04749e 047503 047970 047aae 04801a 04885f 048c16 048c9a 04958e "
+        "049fca 04a81c 04b0e7 04ba1c 04bd70 04be58 04c06f 04c1d8 04caed 04ccbc 04d3b5 04e795 "
+        "04f03e 04f169 04f352 04f938 04fe8d 04ff08 080205 0816e3 0819a6 081afd 0823c6 08276b "
+        "082e36 082fe9 08318b 0831a4 084f0a 085104 085c1b 086361 086e9c 087073 08798c 087a4c "
+        "087c43 089356 0894ec 089e84 08a842 08b3d6 08c021 08c06c 08d945 08dd82 08e7e5 08e84f "
+        "08ebf6 08f458 08f679 08fa28 08fd58 0c07f3 0c0ecb 0c1773 0c184e 0c238d 0c2c54 0c2e57 "
+        "0c2fd1 0c31dc 0c37dc 0c41e9 0c45ba 0c4f9b 0c6743 0c704a 0c8306 0c839a 0c8408 0c8ba2 "
+        "0c8fff 0c96bf 0cb527 0cb5b3 0cb787 0cb78e 0cb7ec 0cbef1 0cc6cc 0cd6bd 0ce4a0 0ce5b5 "
+        "0ce623 0cfc18 100177 100d8c 101b54 102407 10321d 10327e 103b54 104400 104780 10490e "
+        "105172 1052bd 105ddc 1067a3 107100 1086f4 1088d3 108ffe 1094ef 109d7a 10a30f 10a4da "
+        "10ac64 10b1f8 10bc36 10c172 10c3ab 10c61f 10cd54 10da49 10e953 10fc33 140338 1409dc "
+        "1413fb 14230a 143004 143b51 143cc3 144658 144920 1449c5 145120 145594 14563a 14579f "
+        "145ebc 145f94 14656a 147740 1489cb 148c4a 149aa3 149d09 14a0f8 14a32f 14a3b4 14a51a "
+        "14ab02 14b903 14b968 14d11f 14d169 14d1d4 14dab9 14de39 14eb08 14fb70 18022d 180bd0 "
+        "182a57 183386 183cb7 183d5e 185644 18703b 189e2c 18aa0f 18b657 18bb1c 18bb41 18c007 "
+        "18c58a 18cf24 18d276 18d6dd 18d98f 18ded7 18e91d 1c0eaf 1c1386 1c13fa 1c151f 1c1d67 "
+        "1c1ff1 1c20db 1c32ac 1c3cd4 1c3d2f 1c42c2 1c4363 1c472f 1c599b 1c627e 1c6758 1c7055 "
+        "1c73e2 1c7f2c 1c8e5c 1c99db 1ca681 1caecb 1cb46c 1cb796 1ce504 1ce639 1ce6ad 1cf42b "
+        "1cfc2a 1cffad 2008ed 200bc7 2014c4 201e1d 20283e 202bc1 203db2 205383 2054fa 205e64 "
+        "20658e 206bf4 2087ec 208c86 209bdd 20a200 20a680 20a766 20a8bf 20ab48 20aeb6 20c2b0 "
+        "20da22 20dcfd 20df73 20e525 20f17c 20f3a3 20ff0c 2400ba 24016f 240995 241551 24166d "
+        "241ae6 241fa0 2426d6 2427e5 2429b0 242e02 2430f8 243154 243faa 244427 24456b 2446e4 "
+        "244885 244bf1 244c07 245cc5 245f9f 246078 2462c6 24649f 2469a5 246c60 246f8c 247645 "
+        "247755 247f3c 2481c7 2491bb 249745 249eab 24a487 24a52c 24a799 24bcf8 24da33 24dbac "
+        "24deeb 24df6a 24e29d 24e9ca 24ea9b 24ebed 24f603 24fb65 2811ec 281709 281dfb 28221e "
+        "282b96 282cc4 283152 2831f8 283334 28353a 2836f0 283ce4 2841c6 2841ec 2845ac 2848e7 "
+        "284e44 28534e 285471 285fdb 2864b0 2868d2 286ed4 287ab4 28808a 2896b0 289e97 28a6db "
+        "28a9ae 28b448 28c039 28d3ea 28d6ec 28dcc3 28dee5 28e34e 28e5b0 28fbae 2c0786 2c08b4 "
+        "2c0bab 2c0d27 2c15d9 2c1a01 2c2080 2c2768 2c36f2 2c3a91 2c3ab1 2c52af 2c55d3 2c58e8 "
+        "2c63a1 2c693e 2c780e 2c9452 2c97b1 2c9d1e 2ca042 2ca797 2ca79e 2cab00 2cb68f 2cb7a1 "
+        "2cc546 2cc8f5 2ccf58 2ce2d9 2ceb66 2ceca6 2ced89 2cedb0 2cf06a 2cf295 2cfbd2 3005c8 "
+        "301984 30294b 3035c5 3037b3 304596 30499e 304e1b 3061a2 3066d0 307496 307a05 307c4a "
+        "308730 3089a6 308af7 308dd4 308ecf 309610 30963b 309e62 30a1fa 30a2c2 30a30f 30a998 "
+        "30aae4 30c50f 30d17e 30d4e2 30e396 30e4d8 30e98e 30eb15 30f335 30fbb8 30fd65 30fffd "
+        "3400a3 340a98 3410d0 3412f9 341e64 341e6b 342601 342912 342eb6 343638 343da9 3446ec "
+        "344ee2 345184 345840 346679 346ac2 346bd3 346e68 347146 347916 347e00 3483d5 348a3b "
+        "349671 34a137 34a2a2 34a8a0 34b20a 34b354 34cdbe 34d693 34efd7 34f5d7 34fff3 380fad "
+        "382028 3822f4 38378b 38396c 383fe8 3847bc 384c4f 384dd2 385247 386eb2 3870f2 38736e "
+        "38881e 389052 3898e9 38a44b 38b3f7 38bc01 38d09c 38eb47 38f195 38f7f1 38f889 38fb14 "
+        "38fc34 3a72c2 3c058e 3c13bb 3c15fb 3c240a 3c306f 3c366a 3c381f 3c4711 3c4ac9 3c5447 "
+        "3c59c0 3c65d1 3c678c 3c7787 3c7843 3c869a 3c90e0 3c93f4 3c9bc6 3c9d56 3ca161 3ca37e "
+        "3ca916 3cb233 3cb922 3cc03e 3cc5c7 3ccd5d 3cdfbd 3ce824 3cef11 3cf692 3cf808 3cfa43 "
+        "3cfa80 3cffd8 400634 40090c 400eb9 4014ad 401cd4 4024d2 402641 403b7b 40410d 4044ce "
+        "4045c4 404d8e 404f42 406768 406f27 4076a9 407d0f 408edf 40a654 40b15c 40b6e7 40b70e "
+        "40c3bc 40cba8 40dca5 40eb21 40ee6d 40eedd 44004d 4405b8 4409c6 440c4b 44227c 44272e "
+        "44303f 44321d 4455b1 4455c4 4459e3 446747 446a2e 446ee5 447654 447831 4482e5 449bc1 "
+        "449f46 44a038 44a191 44ae44 44b3c5 44be0b 44c346 44c3b6 44c532 44c7fc 44d791 44dbbe "
+        "44e59b 44e968 480031 480234 4805e2 481258 48128f 4825f3 4827c5 482cd0 482fd7 4831db "
+        "483584 483871 483c0c 483fe9 48435a 4846fb 48474b 484982 484996 484c29 484c86 485702 "
+        "486276 486345 48706f 487b6b 4882df 488c63 488eef 48a516 48ad08 48b25d 48bd4a 48cdd3 "
+        "48cfa9 48d539 48db50 48dc2d 48ef61 48f7bc 48f8db 48fc07 48fd8e 4c1fcc 4c2b3b 4c2fd7 "
+        "4c3ce2 4c48d4 4c5077 4c5499 4c617e 4c631b 4c63ad 4c64c9 4c889e 4c8bef 4c8d53 4cae13 "
+        "4caf8e 4cb087 4cb16c 4cca95 4ccbea 4cd0cb 4cd0dd 4cd1a1 4cd629 4cde48 4ce65e 4cf475 "
+        "4cf55b 4cf95d 4cfb45 50016b 5001d9 5004b8 500b23 500b26 5014bd 5014c1 501d93 5021ec "
+        "5025fe 502873 503f50 504172 50464a 504b9e 50586f 505dac 506382 506391 5066e5 50680a "
+        "5068ac 506f77 5078b0 5089d1 508a7f 508d62 508d9e 5093ce 509546 509a88 509f27 50a1f3 "
+        "50a72b 50a75b 50acb9 50f7ed 50f958 540295 540764 540df9 540e30 54102e 5412cb 541310 "
+        "54211d 542259 542369 5425ea 542618 542f2b 5434ef 5439df 544387 54443b 54511b 545284 "
+        "5455d5 545618 545925 54606d 546990 5471dd 54735a 548998 549209 54a51b 54a637 54a6db "
+        "54b121 54bad6 54c480 54cf8d 54d9c6 54dd21 54e15b 54ef43 54f294 54f607 54f6e2 581f28 "
+        "581f8e 582575 582af7 58355d 5856c2 58605f 5873d1 587f66 588336 58879f 589351 5894ae "
+        "58957e 58abfb 58ae2b 58aea8 58b18f 58bad4 58be72 58d061 58d759 58f2fc 58f8d7 58f987 "
+        "58fb3e 5c0339 5c07a6 5c0979 5c0b3b 5c167d 5c1720 5c4879 5c4ca9 5c546d 5c5ebb 5c6117 "
+        "5c647a 5c7075 5c78f8 5c7d5e 5c8505 5c9157 5c9aa1 5ca86a 5cb00a 5cb395 5cb43e 5cbd9a "
+        "5cc0a0 5cc1f2 5cc307 5cc787 5cd89e 5ce747 5ce883 5cf96a 6001b1 600810 60109e 60123c "
+        "60183a 601f56 602e20 6030b3 603d29 604de1 604f5b 605355 605375 6056b1 605e4f 605faa "
+        "6079c9 607ecd 608306 608334 609147 6096a4 609bb4 60a2c6 60a6c5 60a751 60aaef 60b0e8 "
+        "60bbeb 60bd83 60ce41 60d755 60de44 60de94 60def3 60e701 60f18a 60fa9d 64078c 6413ab "
+        "6416f0 642315 642753 6429ff 642cac 642e41 642f1c 643e0a 643e8c 6451f4 6453e0 645e10 "
+        "646140 6467cd 646d4e 646d6c 647924 64876c 64a198 64a28a 64a651 64a963 64b0e8 64bc43 "
+        "64bf6b 64c394 64d562 64d7c0 64f705 64f81c 681324 681bef 6822e5 683045 684571 684983 "
+        "684aae 684c25 686372 6881e0 6889c1 688f84 68951b 68962e 689b43 689e6a 68a03e 68a0f6 "
+        "68a46a 68a828 68b5e3 68cc6e 68d927 68e209 68f543 6c028c 6c047a 6c06d6 6c146e 6c1632 "
+        "6c1a75 6c1d2c 6c2636 6c3491 6c41de 6c442a 6c51bf 6c51e4 6c558d 6c60d0 6c67ef 6c6c0f "
+        "6c71d2 6c7637 6c77f0 6c7f49 6c8243 6cb4fd 6cb749 6cb7e2 6cd1e5 6cd63f 6cd704 6ce874 "
+        "6cebb6 70192f 702f35 7040ff 704698 704e6b 7054f5 7066b9 706e10 707013 7070d5 70723c "
+        "707362 707990 707be8 707ce3 708a09 708cb6 7090b7 709ac4 709c45 70a8e3 70b51a 70be8e "
+        "70c7f2 70d313 70ddef 70e997 70eba5 70fd45 7400e8 740ae1 740cee 7422bb 742435 742869 "
+        "74342b 743c24 74452d 744d6d 7450cd 745909 745aaa 7460fa 7463c2 747069 74872e 74882a "
+        "748daa 749b89 749d8f 74a063 74a528 74a5e3 74a981 74b725 74b8a8 74c14f 74d21d 74d6e5 "
+        "74e9bf 74f90f 74fc77 7804e3 7806c9 78078f 78084d 780e3e 781699 7817be 7818a8 781a32 "
+        "781dba 782599 782b60 782dad 783409 7834b4 7845b3 7845dc 785773 785860 785b64 785c5e "
+        "786256 786a89 787826 788371 7885f4 78966e 789f5b 789faa 78b46a 78b554 78b5f2 78c5f8 "
+        "78c884 78cf2f 78cff9 78d752 78daaf 78dc87 78dd33 78e22c 78eb46 78f09b 78f557 78f5fd "
+        "7c004d 7c0cfa 7c11cb 7c162a 7c1960 7c1ac0 7c1b93 7c1cf1 7c33f9 7c3626 7c3985 7c3d2b "
+        "7c3e74 7c6097 7c669a 7c68b9 7c692b 7c73eb 7c7668 7c7d3d 7c852f 7c8931 7c942a 7c97e1 "
+        "7ca177 7ca23e 7cb15d 7cb59f 7cc385 7cc882 7cd3e5 7cd9a0 7cdc73 7ce53f 800518 801382 "
+        "8025d2 802ec3 802ede 8038bc 803c20 804126 804dcb 8054d9 806036 806933 806f1c 807039 "
+        "80717a 807264 807d14 808426 80b575 80b686 80cc12 80cfa2 80d09b 80d4a5 80dace 80e1bf "
+        "80f1a4 80fb06 80ff60 8415d3 8421f1 843cfc 843e92 8446fe 844765 845075 8454df 845b12 "
+        "8464dd 8467e8 84716a 847637 8492e5 8493a0 849fb5 84a8e4 84a9c4 84ad58 84be52 84cc63 "
+        "84d3d5 84d7de 84db64 84dba4 84dbac 84e986 84ee7f 84fe40 88108f 881196 881566 8815c5 "
+        "8828b3 8836cf 883f27 883fd3 884033 88403b 884477 8853d4 8863c5 886639 8867dc 88693d "
+        "886d2d 886eeb 887460 887477 8881b9 888603 88892f 888e68 888fa4 88a0be 88a2d7 88b4be "
+        "88b899 88bcc1 88bfe4 88c227 88c6e8 88ce3f 88cefa 88cf98 88da04 88ddb8 88e056 88e3ab "
+        "88f56e 88f6dc 88f872 8c054d 8c0572 8c0d76 8c0fc9 8c15c7 8c17b6 8c2114 8c2505 8c3446 "
+        "8c34fd 8c426d 8c5ac1 8c5ebd 8c683a 8c6bdb 8c6d77 8c83e8 8c862a 8c8acd 8ca229 8ca2f5 "
+        "8ca5cf 8ca96d 8cc9e9 8ce5ef 8cebc6 8cfadd 8cfd18 900117 900325 9006db 9016ba 90173f "
+        "9017ac 9017c8 901c23 9025f2 902bd2 903fc3 903fea 904e2b 905e44 9064ad 90671c 9074f2 "
+        "90808f 909497 909507 909838 90a57d 90a5af 90ba09 90c97e 90cc7a 90d733 90f644 90f970 "
+        "90f9b7 9400b0 94049c 9408c7 940b19 940e6b 940ee7 9415b2 942453 942533 94261d 943589 "
+        "9437f7 9440f3 944788 9449f6 945aea 946010 94772b 947af4 947d77 949010 949cbe 94a07d "
+        "94a25d 94a4f9 94ad05 94b271 94ce0f 94cfb0 94d00d 94d2bc 94d54d 94dbda 94df34 94e300 "
+        "94e4ba 94e7ea 94e7f3 94e9ee 94fe22 98045f 980709 980d51 981a35 98247b 982afd 982ff8 "
+        "9835ed 983f60 9844ce 984874 984b06 9851fc 985207 98535f 985a98 986110 98751a 987eb5 "
+        "98818a 98876c 98886c 989c57 989f1e 98a375 98ad1d 98b3ef 98c063 98c08a 98d3d7 98e7f5 "
+        "98f083 98f3f6 9c0351 9c09ca 9c1d36 9c28ef 9c37f4 9c4929 9c52f8 9c5636 9c5766 9c61d7 "
+        "9c69d1 9c713a 9c7370 9c741a 9c746f 9c7da3 9c823f 9c8e9c 9c9567 9c9774 9c9793 9c9e71 "
+        "9ca118 9cb2b2 9cb2e8 9cbfcd 9cc172 9ccf61 9cdbaf 9cdf8a 9ce374 9cec61 a0086f a00a9a "
+        "a00e98 a01c8d a031db a03679 a0406f a04147 a042d1 a0445c a04839 a057e3 a070b7 a07ce4 "
+        "a0889d a08cf8 a08d16 a0a0dc a0a33b a0ad62 a0af12 a0c20d a0c926 a0d7a0 a0d807 a0de0f "
+        "a0df15 a0f479 a0fac8 a400e2 a409b3 a416e7 a4178b a436fe a4373e a43828 a43b0e a44343 "
+        "a44380 a446b4 a46c24 a46da4 a47174 a47952 a47aeb a47b1a a47cc9 a4933f a493ad a493fe "
+        "a49947 a49b4f a4a46b a4aafe a4ac0f a4b61e a4ba76 a4bdc4 a4be2b a4c54e a4c64f a4c74b "
+        "a4caa0 a4cbf6 a4dcbe a4dd58 a4fce7 a809b1 a80c63 a80de1 a82bcd a83512 a83759 a83b5c "
+        "a83ed3 a84616 a8494d a85081 a85ae0 a86e4e a87971 a87c45 a87d12 a88940 a8aa7c a8b271 "
+        "a8c092 a8c252 a8c407 a8c83a a8ca7b a8d081 a8d4e0 a8d601 a8e544 a8e978 a8f059 a8f07c "
+        "a8f266 a8f5ac a8ffba ac075f ac2241 ac3184 ac3328 ac471b ac4e91 ac51ab ac5e14 ac6089 "
+        "ac6175 ac6490 ac751d ac7e01 ac853d ac8ac7 ac8b32 ac8d34 ac9073 ac9232 ac936a ac9929 "
+        "acb3b5 acbd70 acc5b4 accf85 acdcca ace011 ace215 ace342 ace87b aceaea acf970 acff6b "
+        "b00875 b00b22 b01656 b0216f b02491 b02ee0 b03ace b042b7 b04502 b05508 b05a7b b05b67 "
+        "b0735d b0761b b07adf b08900 b098bc b0995a b0a4f0 b0c38e b0c61c b0c787 b0cae7 b0ccfe "
+        "b0d77e b0e17e b0e5ed b0eb57 b0ecdd b0fa8b b0fee5 b40931 b414e6 b41513 b41dc4 b42bb9 "
+        "b43052 b43836 b4394c b43ae2 b44326 b44389 b454f2 b46142 b46e08 b476a4 b47b1a b48655 "
+        "b48901 b49107 b4a10a b4a898 b4b055 b4c2f7 b4c3d9 b4cd27 b4d1f6 b4e5c5 b4f18c b4f49b "
+        "b4f58e b4fbf9 b4ff98 b8005b b808d7 b80b9a b8145c b81d1f b81e9e b827c5 b82b68 b83c20 "
+        "b85600 b85dc3 b85fb0 b8752e b87cd0 b87e40 b8857b b88e82 b89436 b89fcc b8bc1b b8c385 "
+        "b8d4c3 b8d6f6 b8dae8 b8e3b1 bc1896 bc1ae4 bc1e85 bc25e0 bc2ef6 bc36f7 bc3d85 bc3f8f "
+        "bc4c78 bc4ca0 bc620e bc68c3 bc7574 bc7670 bc76c5 bc7b72 bc7f7b bc89b6 bc901c bc9789 "
+        "bc9930 bc9a53 bc9c31 bca0b9 bca231 bcb0e7 bcbcca bcc427 bccd7f bcd206 bce265 c0060c "
+        "c03379 c03e50 c03e75 c03fdd c04e8a c05234 c05bbd c06194 c07009 c07831 c083c9 c084e0 "
+        "c08b05 c09b63 c0a36d c0a938 c0ab2b c0b47d c0b5cd c0bc9a c0bfac c0bfc0 c0d026 c0d193 "
+        "c0d46b c0da5e c0dcd7 c0e018 c0e1be c0e3fb c0e579 c0f4e6 c0f6c2 c0f6ec c0f9b0 c0ffa8 "
+        "c40528 c40683 c4072f c40d96 c412ec c41688 c416c8 c4170e c42155 c4278c c42b44 c4345b "
+        "c43eab c4447d c4473f c44f5f c4550d c457cd c45a86 c45e5c c463c4 c467d1 c469f0 c46dd1 "
+        "c475ea c478a2 c47be3 c48025 c486e9 c49d08 c49f4c c4a1ae c4a402 c4aa99 c4b1d9 c4b8b4 "
+        "c4bb03 c4d438 c4d738 c4d8d4 c4db04 c4de7b c4e287 c4f081 c4fbaa c4ff1f c4ff22 c80cc8 "
+        "c81451 c81fbe c83049 c833e5 c839ac c83e9e c850ce c85195 c868de c884cf c88d83 c890f7 "
+        "c8919d c894bb c89d18 c89f1a c8a776 c8b6d3 c8b78a c8bb81 c8bc9c c8bffe c8c2fa c8c465 "
+        "c8ca63 c8d15e c8d1a9 c8e31d c8e5e0 c8e600 cc0577 cc087b cc1e56 cc1e97 cc208c cc3296 "
+        "cc38e1 cc3dd1 cc4460 cc53b5 cc5c61 cc64a6 cc895e cc8a84 cc9096 cc915b cc96a0 cca223 "
+        "ccb0a8 ccb182 ccb775 ccb7c4 ccba6f ccbbfe ccbc2b ccbce3 cccc81 ccd73c ccfa66 ccff90 "
+        "d00477 d005e4 d00df7 d016b4 d02db3 d03e5c d04e99 d06158 d065ca d069c1 d06dc8 d06f82 "
+        "d07380 d07ab5 d07d33 d07e01 d094cf d0b45d d0c65b d0c67f d0d04b d0d783 d0d7be d0e775 "
+        "d0efc1 d0f3f5 d0f4f7 d0f815 d0ff98 d43f38 d440f0 d44649 d44f67 d45f7a d4612e d462ea "
+        "d46aa8 d46ba6 d46e5c d47327 d47415 d47954 d48866 d48fa2 d49400 d494e8 d49b0c d49fdd "
+        "d4a148 d4a254 d4a923 d4b110 d4bbe6 d4d51b d4d892 d4f242 d4f9a1 d801d0 d80a60 d8109f "
+        "d81bb5 d81ea8 d820a2 d82918 d829f8 d84008 d847bb d8490b d85437 d854f2 d85982 d867d3 "
+        "d86852 d86d17 d874df d876ae d880dc d88863 d88adc d89333 d89b3b d89e61 d8a491 d8b249 "
+        "d8c771 d8c960 d8cc98 d8daf1 d8eba7 d8ef42 dc094c dc121d dc16b2 dc21e2 dc2727 dc2d3c "
+        "dc333d dc42c8 dc6180 dc621f dc6b1b dc729b dc7385 dc7794 dc7e1d dc7ef5 dc868d dc8e6d "
+        "dc9088 dc9166 dc9914 dc9c99 dca782 dcc64b dcd2fc dcd2fd dcd444 dcd7a0 dcd916 dcdb27 "
+        "dcee06 dcef80 e00084 e00630 e00ce5 e00dee e0150b e0191d e01f6a e0247f e02481 e02861 "
+        "e02e3f e03676 e04007 e04027 e04123 e04ba6 e04e5d e06cc5 e07726 e09796 e0a3ac e0ad9b "
+        "e0aea2 e0c0b4 e0cc7a e0cdb8 e0d462 e0da90 e0e0fc e0e37c e0f330 e0f442 e406e0 e4072b "
+        "e407b4 e40a16 e40eee e419c1 e4268b e43493 e435c8 e43ec6 e454e5 e468a3 e472e2 e47319 "
+        "e47727 e47e66 e48210 e48326 e48ec5 e48f1d e4902a e4995f e4a7c5 e4a7d0 e4a8b6 e4b107 "
+        "e4b224 e4b555 e4befb e4c1d8 e4c2d1 e4d373 e4db52 e4dc43 e4dccc e4fb5d e4fda1 e8088b "
+        "e8136e e81e92 e8288d e82bc5 e83f67 e84d74 e84dd0 e84fa7 e86819 e86de9 e87e1c e880e7 "
+        "e884c6 e8a34e e8a660 e8a6ca e8abf3 e8ac23 e8bdd1 e8c3c5 e8cd2d e8d765 e8d775 e8da3e "
+        "e8ea34 e8ea4d e8f085 e8f654 e8f72f e8f9d4 e8fa23 e8fd35 e8ff98 ec1a02 ec1d53 ec233d "
+        "ec388f ec3a52 ec3cbb ec4d47 ec536f ec551c ec5623 ec5aa3 ec753e ec7c2c ec8152 ec819c "
+        "ec877c ec8914 ec8c9a eca1d1 eca62f ecaa8f ecb878 ecb9a5 ecc01b ecc5d2 eccb30 ece61d "
+        "ece9f5 ecf8d0 f00fec f0210e f0258e f02fa7 f033e5 f037cf f03f95 f042f5 f04347 f05501 "
+        "f05c0e f05d88 f063f9 f09838 f09bb8 f0a0b1 f0a4ea f0a951 f0b13f f0b715 f0bdee f0c42f "
+        "f0c478 f0c850 f0c8b5 f0d7ee f0e4a2 f0f7e7 f0f7fc f0fac7 f0fee7 f406a3 f41d6b f4248b "
+        "f425fe f438c1 f4419e f44588 f44c7f f44d3d f453e4 f4559c f45b29 f45c42 f462dc f4631f "
+        "f46802 f47946 f47960 f487c5 f48918 f48e92 f49ff3 f4a157 f4a4d6 f4a59d f4b24e f4b78d "
+        "f4bf80 f4c714 f4cb52 f4dcf9 f4deaf f4e3fb f4e451 f4e5f2 f4f28a f4fbb8 f800a1 f80113 "
+        "f8075d f820a9 f823b2 f828c9 f8293a f82b7f f82e3f f82f65 f83b7e f83dff f83e95 f84abf "
+        "f84cda f85329 f86eee f87588 f87907 f87d3f f89522 f89753 f898b9 f898ef f89a25 f89a78 "
+        "f8af05 f8b132 f8bf09 f8c39e f8de73 f8e811 f8f7b9 fc0736 fc1193 fc122c fc1803 fc1bd1 "
+        "fc1d3a fc2640 fc3f7c fc48ef fc4cef fc4da6 fc4e6d fc50d6 fc51b5 fc65b3 fc73fb fc79dd "
+        "fc862a fc8743 fc931d fc9435 fca0f3 fca27e fcab90 fcbcd1 fcc766 fce1a6 fce33c fceb7b "
+        "fcefd7 fcf738 fcf77b "
+    ),
+    "小米": (
+        "009ec8 00c30a 00ec0a 04106b 046761 047a0b 04ae47 04b167 04c807 04cf8c 04d13a 04e598 "
+        "081c6e 082525 08b339 0c07df 0c1daf 0c9838 0cc6fd 0cedc8 0cf346 10018c 102ab3 103f44 "
+        "10c197 1449d4 14907a 14993e 14d881 14f65a 1801f1 185936 188740 18f0e4 1c2575 1c2ab0 "
+        "1c8bef 1cccd6 1ceaac 2025cc 203462 2034fb 203b34 2047da 2072a9 2082c0 209952 20a60c "
+        "20f478 241145 241fbe 246477 24cf24 24d337 28167f 285923 286c07 28d127 28e31f 2c0b97 "
+        "2c0dcf 2c195c 2cd066 2cfe4f 3007eb 3050ce 341cf0 343932 3480b3 34b98d 34ce00 34f015 "
+        "34fa1c 38a4ed 38c1ed 38c6bd 38e60a 3c135a 3c2ca6 3c3824 3c7f6e 3cafb7 3cbd3e 3ccd57 "
+        "3cef59 400877 40313c 44237c 444a37 44579f 447147 44bdc8 44cbad 44df65 44e213 44f770 "
+        "482ca0 488759 48fda3 4c0220 4c49e3 4c55b2 4c6371 4c8e19 4cc64c 4ce0db 4ce20f 4cf202 "
+        "503dc6 504f3b 50642b 508811 508e49 508f4c 50926a 509839 50a009 50d2f5 50dad6 50ec50 "
+        "50eef8 50fe39 5448e6 54c71e 582059 584498 58b623 58ea1f 5c0214 5c4071 5cd06e 5ce50c "
+        "606ee8 60ab67 60f723 640980 646306 64644a 6490c1 649e31 64a200 64b473 64cc2e 64dde9 "
+        "684db6 68abbc 68b8bb 68c44c 68dfdd 6c0699 6c0dc4 6c483f 6cf784 70217f 703a51 705fa3 "
+        "709751 70bbe9 741575 742344 743822 7451ba 74f2fa 7802f8 7811dc 785333 789987 78d840 "
+        "7c035e 7c03ab 7c0cf1 7c1dd9 7c2adb 7c49eb 7ca449 7cc294 7cd661 7cfd6b 8035c1 80878f "
+        "808f97 80ad16 80e63c 844693 84aede 882f92 884604 8852eb 8854e0 886c60 88b951 88c397 "
+        "8c53c3 8c5af8 8c7a3d 8caace 8cbebe 8cd0b2 8cd9d6 8cdef9 902aee 9078b2 90fb5d 941700 "
+        "94626d 947bae 9487e0 948b93 94d331 9812e0 98171a 987552 98e081 98ee94 98f621 98fae3 "
+        "9c28f7 9c2ea1 9c5a81 9c99a0 9c9d7e 9c9ed5 9cbcf0 a086c6 a439b3 a44519 a44bd5 a45046 "
+        "a45590 a4a930 a4ba70 a4c3be a4c788 a4ccb3 a4e287 a4ff9f a82bd5 a86a86 a89ced ac1e9e "
+        "ac6f73 ac8c46 acc1ee ace4d8 acf7f3 b00be2 b09c63 b0e235 b405a1 b4279b b460ed b47e9f "
+        "b4c4fc b83bcc b850d8 b852e0 b85384 b894e7 b8ea98 bc6193 bc6ad1 bc7fa4 c01693 c05b44 "
+        "c40bcb c46940 c46ab7 c4710f c493bb c82832 c83ddc c85ccc c8bf4c cc033d cc4210 cc4d75 "
+        "ccb5d1 ccd843 ccda20 cceb5e d09c7a d0ae05 d0c1bf d0cec0 d41761 d43538 d4438a d4532a "
+        "d45eec d4970b d4a365 d4d96a d4da21 d4f0ea d832e3 d86375 d893d4 d8b053 d8ce3a d8e374 "
+        "d8eda8 dc3297 dc6ae7 dcb72e dced83 e01f88 e06267 e0806b e0b655 e0ccf8 e0dcff e41b43 "
+        "e44519 e446da e484d3 e4aae4 e4bcaa e4d398 e4db6d e4fe43 e84a54 e85a8b e85fb4 e87eef "
+        "e88843 e89847 e8ba17 e8f791 ec1055 ec30b3 ec4118 ec4d3e ecd09f ecfa5c f06c5d f0b429 "
+        "f41a9c f4308b f460e2 f48b32 f4f5db f843ef f8710c f88306 f8a45f f8ab82 fc0296 fc1999 "
+        "fc4345 fc5b8c fc64ba fca9f5 fcc17d fcd908 "
+    ),
+    "魅族": (
+        "38bc1a 5ccd7c 683e34 90f052 "
+    ),
+    "努比亚": (
+        "884dde dcf090 "
+    ),
+    "中兴": (
+        "0015eb 0019c6 001e73 002293 002512 0026ed 004a77 0056f1 00e7e3 041dc7 042084 046ecb "
+        "049573 08181a 083fbc 084473 086083 089ac7 08aa89 08e63b 08f606 0c014b 0c01a5 0c1262 "
+        "0c3747 0c44c0 0c72d9 101081 1012d0 103c59 10d0ab 14007d 1409b4 142004 143ebf 146080 "
+        "146b9a 14ca56 18132d 1844e6 185e0b 18686a 1879fd 18b0a4 18caa7 1c2704 1c674a 200889 "
+        "20108a 202051 203aeb 205a1d 208986 20e882 20f307 24586e 2475fc 247e51 24a65e 24c013 "
+        "24c44a 24d3f2 28011c 284d7d 287777 287b09 288cb8 28af21 28c87c 28db02 28dea8 28ff3e "
+        "2c26c5 2c704f 2c957f 2cb6c2 2cf1bb 300c23 301f48 304074 304240 3058eb 309935 30b930 "
+        "30c6ab 30cc21 30d386 30dce7 30f31d 34243e 342d0f 343654 343759 344a1b 344b50 344dea "
+        "346987 347839 349677 34ac2f 34dab7 34de34 34e0cf 38165a 382835 384608 38549b 386e88 "
+        "3890af 389148 389e80 38aa20 38c9b1 38d82f 38e1aa 38e2dd 38f6cf 3c6f9b 3c7625 3ca7ae "
+        "3cbcd0 3cda2a 3cf652 3cf9f0 400ef3 405493 4413d0 443262 4441f0 445943 449a52 44a3c7 "
+        "44f436 44fb5a 44ffba 481318 48282f 4859a4 485c54 485fdf 4896d9 48a74e 48d682 4c09b4 "
+        "4c16f1 4c22c9 4c494f 4c4cd8 4cabfc 4cac0a 4ccbf5 504289 505d7a 505e24 5078b3 508cc9 "
+        "50af4d 50e24e 540955 541f8d 5422f8 542b76 544617 5478f0 5484dc 5488d5 54be53 54ce82 "
+        "54ded3 584bbc 585ff6 5872c9 589204 58d312 58ed99 58fe7e 58ffa1 5c101e 5c3a3d 5c4dbf "
+        "5c7dae 5ca4f4 5cbbee 5ceb52 5cffa9 601466 601888 606bb3 6073bc 60e5d8 64136c 641c8d "
+        "646e60 647520 648505 64baa4 64db38 64eb94 681ab2 68275f 682add 6877da 6887bd 688af0 "
+        "68944a 689e29 689ff0 6c11ba 6c7742 6c8b2f 6ca75f 6cb881 6cd008 6cd2ba 70110e 702e22 "
+        "706ac9 709f2d 74238d 7426ff 7433e9 743eea 744aa4 746f88 74866f 749781 74a78e 74b57e "
+        "781d4a 7826a6 78305d 78312b 785237 787e42 7890a2 789682 78c1a7 78e8b6 7c3953 7c60db "
+        "7c7d21 7c86f3 7cb30a 8006d9 802d1a 807c0a 808800 80b07b 80e8a4 84139f 841623 841c70 "
+        "843c99 84742a 847460 8493b2 84f2c1 84f5eb 885dfb 887b2c 887fd5 889b74 889e96 88c174 "
+        "88c78f 88d274 8c14b4 8c1801 8c68c8 8c7967 8c8e0d 8cdc02 8ce081 8ce117 8ceefd 901d27 "
+        "9079cf 907e43 90869b 90b942 90c710 90c7d8 90d432 90d8f3 90fd73 940b83 94286f 949869 "
+        "949f8b 94a7b7 94bf80 94cbcd 94e3ee 98006a 981333 9817f1 983fa4 986610 986cf5 989891 "
+        "989ab9 98ee8c 98f428 98f537 9c2f4e 9c4fac 9c635b 9c63ed 9c6f52 9ca9e4 9cb400 9cd24b "
+        "9ce91c a0092e a01077 a0552e a091c8 a0cff5 a0ec80 a41a6e a44027 a47e39 a4f33b a802db "
+        "a84021 a87484 a89a8c a8a668 ac00d0 ac0416 ac6462 acad4b b00ad5 b075d5 b08b92 b0acd2 "
+        "b0b194 b0c19e b40421 b41c30 b45f84 b472d4 b47ca6 b49842 b4b362 b4dedf b805ab b85213 "
+        "b8d4bc b8dd71 b8e3bf b8f0b9 bc1695 bc41a0 bc4529 bc629c bcbd84 bcf45f bcf88b bcff54 "
+        "c04943 c0515c c09296 c094ad c09fe1 c0b101 c0fd84 c421b9 c42728 c4741e c492d9 c4a366 "
+        "c4ccf9 c4ebff c84c78 c85a9f c864c7 c87b5b c89828 c8b0b2 c8eaf8 cc1afa cc29bd cc763a "
+        "cc7b35 cca08f ccb777 ccc253 d0154a d058a8 d05919 d05ba8 d0608c d071c4 d0bb61 d0c730 "
+        "d0dd7c d0f928 d0f99b d437d7 d45f2c d46195 d47226 d476ea d4955d d49e05 d4b709 d4c1c8 "
+        "d4e3c5 d4f756 d8097f d80ae6 d8312c d83139 d84a2b d855a3 d860e6 d86bfc d87495 d8855e "
+        "d88c73 d89a0d d8a0e8 d8a8c8 d8b2aa d8e844 dc028e dc3052 dc3642 dc5193 dc6880 dc7137 "
+        "dcdfd6 dce5d8 dcf8b9 e01954 e0383f e04102 e07c13 e09d1e e0a1ce e0a447 e0b668 e0c29e "
+        "e0c3f3 e0dad7 e447b3 e44e12 e45bb3 e4604d e466ab e47723 e47e9a e47f3c e4bd4b e4ca12 "
+        "e4cda7 e808af e84368 e8567a e86e44 e88175 e8a1f8 e8acad e8b541 e8e7c3 ec1d7f ec237b "
+        "ec6cb5 ec725b ec79c0 ec8263 ec8a4c ecc342 ecc3b0 ecf0fe f00c51 f01b24 f07a55 f084c9 "
+        "f0ab1f f0ed19 f412da f41af7 f41f88 f42d06 f42e48 f43a7b f46de2 f4b5aa f4b8a7 f4e4ad "
+        "f4e84f f4f647 f4fc49 f80df0 f856c3 f864b8 f8731a f87928 f8a34f f8dfa8 fc2d5e fc4009 "
+        "fc449f fc8a3d fc8af7 fc94ce fcabf5 fcc897 fcfa21 "
+    ),
+    "摩托罗拉": (
+        "00047d 000a28 000ec7 001885 001f92 002075 002437 002492 006201 00a0bf 00b8b6 00e00c "
+        "00fade 0434f6 04d395 0838e6 083f21 08aa55 08cc27 0c7165 0c7db0 0ccb85 0cec8d 102b1c "
+        "10746f 140589 141aa3 1430c6 1438fa 185f27 1c56fe 1c64f0 2036d0 20ab53 20b868 2446c8 "
+        "24b5b9 24d53b 24da9b 2812d0 2c1719 2cfdab 3009c0 304b07 3083d2 34bb26 3880df 38e39f "
+        "38ec07 40786a 408805 40a108 40fafe 441c7f 4458e4 4480eb 482cea 4888ca 4ccc34 4ce4b6 "
+        "50131d 5016f4 502fbb 504472 542758 58d9c3 5c5188 601d91 608d28 60beb5 6411a4 64db43 "
+        "68871c 689268 68c44d 6c976d 74136a 74b059 74bef3 78d6dc 7c4685 7c7b1c 7ca05e 7ca53e "
+        "8058f8 806c1b 84100d 8457eb 84b8b8 88797e 88b4a6 8c4e46 8cf112 9068c3 90735a 90b141 "
+        "90b9f9 94be46 980ca5 982ba6 9c862b 9cd917 a0465a a422b6 a42df1 a470d6 a89675 a8d88d "
+        "b04ab4 b07994 b0c2c7 b83446 b87e39 b898ad b8a25d b8e28c bc1d89 bc98df bcffeb c06b55 "
+        "c08c71 c4493e c484c0 c4a052 c805a4 c85895 c89f0c c8a1dc c8c750 c8d959 cc0df2 cc61e5 "
+        "ccc3ea d00401 d07714 d0f88c d45b51 d45e89 d463c6 d4c94b d8630d d8cfbf dcbfe9 dceb4d "
+        "e01ffc e0757d e09861 e0a366 e42224 e426d5 e4907e e89120 ec08e5 ec8892 eced73 f02e7a "
+        "f0d7aa f4f1e1 f4f524 f81f32 f8cfc5 f8e079 f8ef5d f8f1b6 fcb9df fcd436 "
+    ),
+    "联想": (
+        "00061b 0012fe 10c595 1436c6 149fe8 207693 48c35a 503cc4 6099d1 60d9a0 6c5f1c 70720d "
+        "74042b 809621 80cf41 88708c 98ffd0 9c9613 a03299 a41194 a48cdb ac3870 c8ddc9 cc07e4 "
+        "d4223f d853bc d87157 e02cb2 ec89f5 "
+    ),
+    "三星": (
+        "0000f0 000278 0007ab 000918 000dae 000de5 001247 0012fb 001377 001599 0015b9 001632 "
+        "00166b 00166c 0016db 0017c9 0017d5 0018af 001a8a 001b98 001c43 001d25 001df6 001e7d "
+        "001ee1 001ee2 001fcc 001fcd 002119 00214c 0021d1 0021d2 002339 00233a 002399 0023c2 "
+        "0023d6 0023d7 002454 002490 002491 0024e9 002538 002566 002567 002637 00265d 00265f "
+        "002b70 006f64 007204 0073e0 007c2d 007d3b 008701 00b5d0 00bf61 00c3f4 00e064 00e3b2 "
+        "00f46f 00fa21 04180f 041bba 04292e 04b1a1 04b429 04b9e3 04ba8d 04bdbf 04cb01 04d6aa "
+        "04e4b6 04fe31 08023c 0808c2 081093 08152f 0821ef 08373d 083d88 087808 088c2c 08a5df "
+        "08aed6 08bfa0 08c5e1 08d42b 08eca9 08ee8b 08fc88 08fd0e 0c02bd 0c1420 0c2fb0 0c323a "
+        "0c715d 0c8910 0c8dca 0ca8a7 0cb319 0cdfa4 0ce0dc 1007b6 101dc0 1029ab 102b41 103047 "
+        "103917 103b59 1077b1 1089fb 108ee0 109266 10abc9 10d38a 10d542 10e4c2 10ec81 140152 "
+        "140b9e 141f78 1432d1 1449e0 14568e 1489fd 1496e5 149f3c 14a364 14a6b9 14b484 14bb6e "
+        "14e01d 14f42a 1816c9 1819d6 181eb0 182195 18227e 182654 182666 183a2d 183f47 184617 "
+        "184e16 184ecb 1854cf 185bb3 1867b0 1869d4 188331 18895b 18ab1d 18b83d 18bfb3 18ce94 "
+        "18e2c2 1c232c 1c3576 1c3ade 1c5a3e 1c62b8 1c66aa 1c76f2 1c869a 1caf05 1caf4a 1ce57f "
+        "1ce61d 1cf8d0 2013e0 2015de 202680 202d07 20326c 203b67 205531 205ef7 206432 206e9c "
+        "20cc73 20d390 20d5bf 20dbab 240935 240a3f 241153 24181d 2424b7 244b03 244b81 245ab5 "
+        "2460b3 246800 2468b0 24920e 24a452 24c613 24c696 24dbed 24f0d3 24f40a 24f5aa 24fce5 "
+        "2802d8 280708 2827bf 28395e 283dc2 2872c6 288335 28987b 289f04 28af42 28bab5 28c21f "
+        "28cc01 28de1c 28e6a9 2c0e3d 2c15bf 2c4053 2c4401 2c9975 2cae2b 2cbaba 2cda46 30074d "
+        "301966 306222 306a85 307467 3096fb 30ab6a 30c7ae 30c9cc 30cbf8 30cda7 30d587 30d6c9 "
+        "30de52 34145f 3423ba 342d0d 343111 3482c5 348a7b 34aa8b 34be00 34c232 34c3ac 34e3fb "
+        "34f043 34f084 380195 380a94 380b40 3816d1 382dd1 382de8 384a80 3868a4 386a77 388a06 "
+        "388cef 388f30 389496 389af6 38aa3c 38d40b 38ece4 3c0518 3c0a7a 3c195e 3c20f6 3c2983 "
+        "3c318a 3c576c 3c5a37 3c6200 3c8bfe 3ca10d 3cbbfd 3cdcbc 3cf7a4 400e85 4011c3 40163b "
+        "4035e6 405ef6 40d3ae 40de24 40e99b 4416fa 444e1a 44552b 445ce9 446d6c 44783e 448f17 "
+        "44c63c 44ea30 44f459 48137e 4827ea 483f72 4844f7 4849c7 485169 4861ee 48794d 489a58 "
+        "489dd1 48bce1 48c796 48ef1c 4c2e5e 4c3946 4c3c16 4c5739 4c6641 4c66a6 4ca56d 4cbca5 "
+        "4cc95e 4cdd31 4cebb0 4cecee 5001bb 503275 503da1 5049b0 5050a4 5056bf 507705 508569 "
+        "5092b9 509ea7 50a4c8 50b7c3 50c8e5 50ccf8 50ddab 50f0d3 50f520 50fc9f 54104f 54219d "
+        "543ad6 5440ad 5444a3 54880e 5492be 549b12 54b802 54bd79 54d17d 54dd4f 54f201 54fa3e "
+        "54fcf0 582071 5879e0 58a639 58b10f 58c38b 58c5cb 5c0a5b 5c10c5 5c2e59 5c3c27 5c497d "
+        "5c5136 5c5181 5c5e0a 5c865c 5c9960 5ca39d 5cac3d 5cc1d7 5ccb99 5cd33d 5cdc49 5ce8eb "
+        "5cedf4 5cf6dc 603aaf 60684e 606bbd 6077e2 607fcb 608e08 608f5c 609578 60a10a 60a4d0 "
+        "60af6d 60b4a2 60c5ad 60d0a9 60ff12 64037f 6407f6 6417cd 641b2f 641cae 641cb0 6456b5 "
+        "645df4 6466d8 646cb2 647791 647bce 6489f1 64ace0 64b310 64b5f2 64b853 64d0d6 64e7d8 "
+        "680571 682737 684898 684ae9 685acf 6872c3 687d6b 687dac 68bfc4 68dfe4 68e7c2 68ebae "
+        "68fcca 6c006b 6c2f2c 6c2f8a 6c5563 6c70cb 6c8336 6cacc2 6cb7f4 6cc7ec 6cddbc 6cf373 "
+        "700971 701f3c 70288b 702ad5 704ee0 705aac 70b13d 70ce8c 70f927 70fd46 74190a 741eb1 "
+        "74458a 745f00 746dfa 748b23 749ef5 74eb80 74f441 74f67a 78009e 781fdb 782327 7825ad "
+        "7833c6 783716 7840e4 7846d4 78471d 7849d7 78521a 78595e 786089 789ed0 78a873 78abbb "
+        "78b6fe 78bdbc 78c11d 78c3e9 78d6f0 78e0c5 78f238 78f7be 7c0a3f 7c0bc6 7c1c68 7c2302 "
+        "7c2edd 7c38ad 7c6456 7c752d 7c787e 7c7bbf 7c8956 7c8bb5 7c9122 7cc225 7cf854 7cf90e "
+        "800794 800d3f 8018a7 801970 8020fd 8031f0 80398c 804786 804e70 804e81 80542d 80549c "
+        "805719 80656d 8075bf 807b3e 8086d9 808943 808abd 809ff5 80ceb9 840b2d 84119e 841985 "
+        "842289 842519 8425db 842e27 8437d5 843838 845181 8455a5 845f04 849866 84a466 84b541 "
+        "84c0ef 84eee4 88299c 88329b 885e54 887598 888322 889b39 889f6f 88a303 88add2 88bd45 "
+        "8c1abf 8c2e72 8c6a3b 8c71f8 8c7712 8c79f5 8c83e1 8c9885 8ca3ec 8cb0e9 8cb84a 8cbfa6 "
+        "8cc5d0 8cc8cd 8cdee6 8ce5c0 8cea48 8cf5a3 9000db 900628 900a48 90187c 90633b 906989 "
+        "908175 9097f3 90b144 90b622 90eec7 90f1aa 90f80c 9401c2 942ddc 94350a 945103 945244 "
+        "9463d1 9476b7 947be7 948bc1 94b10a 94b43a 94d771 94e129 94e6ba 98063c 980c82 980d6f "
+        "981dfa 982d68 98398e 983fe8 984e8a 9852b1 9880ee 988389 98b08b 98b8bc 98d742 98fb27 "
+        "9c0298 9c2595 9c2a83 9c2e7a 9c3928 9c3aaf 9c5fb0 9c65b0 9c73b1 9c8306 9c8c6e 9ca513 "
+        "9cd35b 9ce063 9ce6e7 9cf27e a00798 a00bba a01081 a01b9e a02195 a027b6 a0562c a06090 "
+        "a07591 a07d9c a0821f a0ac69 a0b0bd a0b4a5 a0cbfd a0d05b a0d722 a0d7f3 a407b6 a4307a "
+        "a46cf1 a475b9 a48431 a49a58 a49ddd a49fe7 a4a490 a4c69a a4d990 a4ebd3 a803cc a80600 "
+        "a816d0 a82bb9 a830bc a8346a a84b4d a8515b a87650 a8798d a87c01 a88195 a887b3 a89fba "
+        "a8ba69 a8cab9 a8d162 a8db03 a8ee67 a8f274 ac1e92 ac3613 ac5322 ac5a14 ac5f3e ac6c90 "
+        "ac80fb acafb9 acc33a acee9e b047bf b04a6a b05476 b064e0 b06fe0 b099d7 b0c4e7 b0c559 "
+        "b0d09c b0de31 b0df3a b0e45c b0ec71 b0f2f6 b407f9 b40b1d b41584 b41a1d b43a28 b440dc "
+        "b46293 b47064 b47443 b479a7 b49d02 b4bff6 b4ce40 b4d5e5 b4ef39 b857d8 b85a73 b85e7b "
+        "b86ce8 b8a0b8 b8a825 b8b409 b8bbaf b8bc5b b8c68e b8d9ce bc0eab bc107b bc1485 bc20a4 "
+        "bc277a bc32b2 bc4486 bc455b bc4760 bc5274 bc5451 bc72b1 bc765e bc79ad bc7abf bc7e8b "
+        "bc851f bc8ccd bc9307 bca080 bca58b bcb1f3 bcb2cc bcd11f bce63f bcebe8 bcf730 c01173 "
+        "c0174d c0238d c03d03 c048e6 c06599 c07ad6 c087eb c08997 c09727 c0bdc8 c0bdd1 c0d2dd "
+        "c0d3c0 c0d5e2 c0dcda c418e9 c41c07 c44202 c45006 c4576e c45d83 c462ea c4731e c47764 "
+        "c47d9f c488e5 c493d9 c4ae12 c4ef3d c8120b c81479 c819f7 c83870 c8418a c85142 c87e75 "
+        "c8908a c8a6ef c8a823 c8ba94 c8bd4d c8bd69 c8d7b0 cc051b cc07ab cc20ac cc2119 cc3a61 "
+        "cc464e cc6ea4 ccb11a cce686 cce9fa ccf826 ccf9e8 ccf9f0 ccfe3c d003df d004b0 d0176a "
+        "d01b49 d022be d02544 d03169 d039fa d056fb d059e4 d0667b d07fa0 d087e2 d0b128 d0c1b1 "
+        "d0c24e d0d003 d0dfc7 d0fccc d411a3 d42ca6 d47ae2 d487d8 d48890 d48a39 d49dc0 d4ae05 "
+        "d4e6b7 d4e8b2 d80831 d80b9a d831cf d85575 d857ef d85b2a d868a0 d868c3 d87154 d890e8 "
+        "d89d13 d8a35c d8c4e9 d8e0e1 dc44b6 dc6672 dc69e2 dc7144 dc74a8 dc87f8 dc8983 dc9ded "
+        "dcc49c dccce6 dccf96 dcdce2 dcf756 e0036b e09971 e09d13 e0aa96 e0c377 e0cbee e0d083 "
+        "e0db10 e41088 e4121d e432cb e440e2 e458b8 e458e7 e45d75 e47cf9 e47dbd e49282 e492fb "
+        "e49f7d e4a430 e4b021 e4e0c5 e4ece8 e4f3c4 e4f8ef e4faed e8039a e81132 e83a12 e84e84 "
+        "e8508b e85497 e86dcb e87f6b e89309 e8aacb e8b4c8 e8c913 e8e5d6 ec107b ec1f72 ec7cb6 "
+        "ec90c1 ec9bf3 ecaa25 ecb550 ece09b f0051b f008f1 f025b7 f03965 f0524d f05a09 f05b7b "
+        "f065ae f067b1 f06bca f0704f f0728c f08a76 f0cd31 f0e426 f0e77e f0ee10 f0f564 f400a2 "
+        "f40228 f409d8 f40e22 f42b8c f4428f f47190 f47b5e f47def f49f54 f4c248 f4d9fb f4dd06 "
+        "f4f309 f4fefb f8042e f83f51 f84e58 f85b6e f877b8 f884f2 f88f07 f8d0bd f8e61a f8f1e6 "
+        "fa63e1 fc0012 fc039f fc1910 fc1a46 fc1f19 fc4203 fc643a fc6e83 fc8f90 fc936b fca13e "
+        "fca621 fcaab6 fcc734 fcde90 fce5f0 fcf136 "
+    ),
+    "Apple": (
+        "000393 000502 000a27 000a95 000d93 0010fa 001124 001451 0016cb 0017f2 0019e3 001b63 "
+        "001cb3 001d4f 001e52 001ec2 001f5b 001ff3 0021e9 002241 002312 002332 00236c 0023df "
+        "002436 002500 00254b 0025bc 002608 00264a 0026b0 0026bb 003065 003ee1 0050e4 0056cd "
+        "005b94 006171 0066dc 006d52 007d60 00812a 008865 008a76 009235 0097f1 00a040 00b362 "
+        "00c585 00c610 00cdfe 00db70 00f39f 00f4b9 00f76f 040cce 04137a 041552 041e64 042665 "
+        "042ec1 0434cf 0441a5 04489a 044bed 0452f3 045453 046865 0469f8 047295 0472ef 0499b9 "
+        "0499bb 049d05 04b5b2 04bc6d 04bfd5 04d3cf 04db56 04e536 04f13e 04f7e4 080007 08240b "
+        "082573 082cb6 085d53 086202 086518 086698 086d41 087045 087402 0887c7 088edc 089542 "
+        "08c729 08c7b5 08e64b 08e689 08f4ab 08f69c 08f8bc 08ff44 0c1539 0c1563 0c19f8 0c2d71 "
+        "0c3021 0c3b50 0c3e9f 0c4de9 0c5101 0c517e 0c53b7 0c6ac4 0c6f8b 0c74c2 0c771a 0c85e1 "
+        "0ca3b2 0cbc9f 0cc56c 0ccc5d 0cce6b 0cd746 0cdbea 0ce441 0ce5a1 0cfbcf 100020 101c0c "
+        "102959 102fca 103025 1040f3 10417f 104210 107dc8 1093e9 1094bb 109add 109e6b 109f41 "
+        "10a1da 10a2d3 10a4c9 10b588 10b9c4 10bd3a 10cee9 10cf0f 10da63 10ddb1 10e2c9 140498 "
+        "14109f 14147d 141a97 141ba0 14205e 142876 142d4d 1435b7 145a05 1460cb 147ae4 147dda "
+        "147fce 148509 14876a 1488e6 148f79 148fc6 14946c 1495ce 149877 1499e2 149d99 14b653 "
+        "14bd61 14c213 14c88b 14d00d 14d19e 14d55c 14f287 182032 1832de 183451 183eef 183f70 "
+        "184a53 1855e3 1856c3 186590 187eb9 18810e 189efc 18a084 18af61 18af8f 18b842 18e671 "
+        "18e7b0 18e7f4 18ee69 18f1d8 18f643 18fab7 1c0d7d 1c0ec2 1c1ac0 1c1dd3 1c36bb 1c3c78 "
+        "1c57dc 1c5cf2 1c61bf 1c6a76 1c7125 1c7754 1c8682 1c8e2a 1c9148 1c9180 1c9e46 1caba7 "
+        "1cb3c9 1ce209 1ce62b 1cf64c 1cf9d5 200484 200e2b 201582 201a94 202df6 2032c6 2037a5 "
+        "203cae 20463a 20521d 206980 20768f 2078cd 2078f0 207d74 20845f 208c0a 2091df 209bcd "
+        "20a2e4 20a5cb 20ab37 20c9d0 20e2a8 20e874 20ee28 20f4d4 20fa85 241b7a 241eeb 24240e "
+        "242aea 24559a 245ba7 245e48 246d10 24a074 24a2e1 24ab81 24b339 24d0df 24e314 24f094 "
+        "24f677 28022e 280244 280b5c 282d7f 2834ff 283737 2849e9 284b54 28575d 285aeb 286ab8 "
+        "286aba 2877f1 2883c9 288eec 288ff6 28a02b 28c1a0 28c538 28c709 28cfda 28cfe9 28d5b1 "
+        "28e02c 28e14c 28e7cf 28ea2d 28ec95 28ed6a 28f033 28f076 28ff3c 2c1809 2c1cf7 2c1f23 "
+        "2c200b 2c326a 2c3361 2c57ce 2c61f6 2c7600 2c7cf2 2c81bf 2c8217 2c9520 2cb43a 2cbc87 "
+        "2cbe08 2cc253 2cca16 2cdf68 2cf0a2 2cf0ee 300916 300e43 3010e4 3035ad 303b7c 305714 "
+        "30636b 307ad2 308216 309048 3090ab 30a033 30a7f5 30c0ae 30d53e 30d7a1 30d875 30d9d9 "
+        "30e04f 30e226 30f7c5 30fe6c 3408bc 340e22 3410be 341298 34159e 342840 342b6e 34318f "
+        "34363b 344262 3451c9 346691 347c25 348296 348c5e 34a395 34a8eb 34ab37 34b1eb 34c059 "
+        "34c386 34daa1 34e2fd 34e8cb 34ee16 34f68d 34f8dd 34fd6a 34fe77 380484 3809fb 380f4a "
+        "38484c 38539c 386233 3865b2 3866f0 3871de 387f8b 3888a4 38892c 389cb2 38b54d 38c43a "
+        "38c986 38cada 38e13d 38ec0d 38f9d3 3c0630 3c0754 3c07d7 3c15c2 3c1eb5 3c22fb 3c2ccd "
+        "3c2ef9 3c2eff 3c3464 3c39c8 3c3b77 3c4dbe 3c5002 3c6d89 3c7d0a 3ca6f6 3cab8e 3cbf60 "
+        "3cbfd7 3ccd36 3ccd40 3cd0f8 3cdd57 3ce072 3cfb02 402619 402f53 403004 40331a 403cfc "
+        "404d7f 404e9e 406c8f 4070f5 407911 40831d 4089c2 40921a 4098ad 409c28 40a6d9 40b395 "
+        "40b3fa 40bc60 40c711 40cbc0 40d160 40d32d 40da5c 40e64b 40edcf 40f946 440010 4409da "
+        "4418fd 441b88 441eb0 4425f4 442a60 443583 444adb 444c0c 4463b6 4490bb 449d76 449e8b "
+        "44a10e 44a7f4 44a8fc 44c65d 44d884 44da30 44e66e 44e853 44f09e 44f21b 44fb42 480a28 "
+        "48262c 482b75 48352b 4835ab 483b38 48437c 484baa 4860bc 48746e 48a195 48a91c 48b8a3 "
+        "48bf6b 48ca68 48d705 48e15c 48e1ca 48e9f1 4c091b 4c20b8 4c2eb4 4c3275 4c569d 4c57ca "
+        "4c5d6a 4c6be8 4c74bf 4c7975 4c7c5f 4c7cd9 4c820c 4c8d79 4c97cc 4c9ff1 4cab4f 4cad35 "
+        "4cb199 4cb910 4ccdb6 4cd012 4ce650 4ce6c0 501fc6 5023a2 503237 503b70 50578a 507a55 "
+        "507ac5 508114 5082d5 50a67f 50a6d8 50b127 50bc96 50de06 50ead6 50ed3c 50f265 50f351 "
+        "50f4eb 540910 542696 542906 542a43 542b8d 5432c7 5433cb 544e90 5462e2 54724f 549963 "
+        "549f13 54ae27 54b8db 54e43a 54e61b 54eaa8 54ebe9 580ad4 580fa5 581faa 582a93 583653 "
+        "58404e 5851a3 585595 5855ca 5856aa 5864c4 58666d 586b14 5873d8 587f57 5893e8 58ad12 "
+        "58b035 58b965 58d349 58e28f 58e6ba 5c0947 5c13ac 5c13cc 5c1bf4 5c1dd9 5c23c2 5c3e1b "
+        "5c50d9 5c5230 5c5284 5c5948 5c7017 5c8730 5c89bc 5c8d4e 5c9175 5c95ae 5c969d 5c97f3 "
+        "5c9977 5c9ba6 5ca12e 5cadba 5cadcf 5cb8b7 5ce91e 5cf5da 5cf7e6 5cf938 600308 6006e3 "
+        "600f6b 602ed5 6030d4 60334b 603e5f 6057c8 606525 606944 6070c0 607ec9 608110 608246 "
+        "608373 608b0e 608c4a 609217 609316 6095bd 609ac1 60a37d 60bec4 60c547 60c807 60ca3a "
+        "60d039 60d9c7 60dd70 60de18 60f445 60f549 60f81d 60facd 60fb42 60fda6 60fec5 640bd7 "
+        "640c91 64200c 643135 6441e6 644842 645a36 645aed 646d2f 647033 6476ba 649abe 64a3cb "
+        "64a5c3 64b0a6 64b9e8 64bd6d 64c045 64c753 64c905 64d2c4 64e682 680927 681a47 682f67 "
+        "683036 683b09 683ec0 684465 6845cc 684a5f 685b35 685edd 68644b 6883cb 68967b 689c70 "
+        "68a593 68a729 68a86d 68ab1e 68ae20 68cac4 68d93c 68dbca 68e580 68ef43 68efdc 68fb7e "
+        "68fef7 6c1270 6c19c0 6c1f8a 6c3aff 6c3e6d 6c4008 6c4a85 6c4d73 6c709f 6c72e7 6c7e67 "
+        "6c8dc1 6c94f8 6c96cf 6cab31 6cb133 6cc26b 6ce5c9 6ce85c 701124 701384 7014a6 7022fe "
+        "70317f 703c69 703eac 70480f 704ca2 705681 7062cb 70700d 7072fe 7073cb 7081eb 708cf2 "
+        "709684 70a2b3 70ae2a 70aed5 70b306 70bb5b 70cd60 70dee2 70e72c 70ea5a 70ece4 70ef00 "
+        "70f087 70f94a 740ea4 7414d0 7415f5 741bb2 742917 742959 743174 743f8e 744218 74428b "
+        "74650c 74718b 7473b4 747786 748114 748d08 748f3c 749eaf 74a6cd 74b587 74cc40 74d5e8 "
+        "74e1b6 74e2f5 74e987 78028b 7831c1 783a84 783f4d 784f43 785ecc 7864c0 7867d7 786c1c "
+        "78753e 787984 787b8a 787e61 78886d 78960d 789f70 78a3e4 78a7c7 78ca39 78d162 78d75f "
+        "78e3de 78fbd8 78fd94 7c0191 7c04d0 7c11be 7c2499 7c296f 7c2aca 7c3b2d 7c4b26 7c4fcd "
+        "7c5049 7c59b1 7c6130 7c6d62 7c6df8 7c9a1d 7ca1ae 7cab60 7cc06f 7cc180 7cc3a1 7cc537 "
+        "7cc8df 7cd1ad 7cd1c3 7cd2da 7cd62c 7cecb1 7cf05f 7cf34d 7cfadf 7cfc16 80006e 80045f "
+        "800c67 801242 801d39 803fd4 804715 804971 804a14 8054e3 805fc5 80657c 808223 8083f6 "
+        "80929f 80953a 809698 80a997 80af19 80b03d 80b989 80be05 80c327 80d1ce 80d605 80e650 "
+        "80ea96 80ed2c 840511 840f4c 842789 842999 842f57 843835 844167 846878 84788b 848506 "
+        "8488e1 8489ad 848c8d 848e0c 849437 84a134 84ab1a 84ac16 84ad8d 84b153 84b1e4 84d328 "
+        "84fcac 84fcfe 88039e 881032 8817a8 881908 881e5a 881fa1 88200d 882c31 884d7c 8851f2 "
+        "885395 8863df 886440 88665a 8866a5 886b6e 886bdb 887015 887e9b 88a479 88a9b7 88ae07 "
+        "88b291 88b7eb 88b945 88c08b 88c663 88cb87 88d546 88e87f 88e9fe 88f2ce 8c006d 8c08aa "
+        "8c26aa 8c2937 8c2daa 8c3396 8c5877 8c7aaa 8c7b9d 8c7c92 8c8283 8c8590 8c861e 8c8ef2 "
+        "8c8fe9 8c91a4 8c986b 8cc246 8cec7b 8cf4f5 8cfaba 8cfe57 9027e4 902c09 9035a2 903c92 "
+        "904cc5 904de2 905f7a 9060f1 90623f 907240 90812a 908158 90840d 908c43 908d6c 909b6f "
+        "909c4a 90a25b 90ac6d 90b0ed 90b21f 90b790 90b931 90c1c6 90cde8 90dd5d 90e17b 90ecea "
+        "90fd61 940bcd 940c98 940e5f 941625 942157 942b68 943fd6 945c9a 948978 949426 94ad23 "
+        "94b01f 94bf2d 94e96a 94ea32 94f6a3 94f6d6 9800c6 9801a7 9803d8 98076a 980daf 9810e8 "
+        "981ca2 983c8c 9842f5 98460a 98502e 985aeb 9860ca 98698a 989e63 98a5f9 98b379 98b8e3 "
+        "98ca33 98cab5 98cf7d 98d6bb 98dd60 98e0d9 98e859 98f0ab 98fe94 98fee1 9c04eb 9c1a25 "
+        "9c207b 9c28b3 9c293f 9c35eb 9c3e53 9c4fda 9c583c 9c5884 9c6076 9c648b 9c760e 9c79e3 "
+        "9c84bf 9c8ba0 9c924f 9ca9c5 9cc394 9cdaa8 9ce33f 9ce65e 9cf387 9cf3ac 9cf48e 9cfa76 "
+        "9cfc01 9cfc28 a01828 a03be3 a04ea7 a04ecf a05272 a056f3 a07817 a0782d a087be a0999b "
+        "a09a8e a09d22 a0a309 a0b40f a0c1c5 a0d1b3 a0d795 a0e390 a0edcd a0ee1a a0fbc5 a40987 "
+        "a416c0 a43135 a44280 a45e60 a46706 a477f3 a483e7 a4b197 a4b805 a4c337 a4c361 a4c6f0 "
+        "a4cf99 a4d18c a4d1d2 a4d23e a4d931 a4e975 a4f1e8 a4f6e6 a4f6e8 a4f841 a4f921 a4fc14 "
+        "a81af1 a82066 a82c89 a84a28 a851ab a85b78 a85bb7 a85c2c a85f61 a860b6 a8667f a87cf8 "
+        "a8817e a886dd a88808 a88e24 a88fd9 a8913d a8968a a89c78 a8abb5 a8bb56 a8bbcf a8be27 "
+        "a8fad8 a8fe9d ac007a ac0775 ac15f4 ac1615 ac1d06 ac1f74 ac293a ac3c0b ac4500 ac49db "
+        "ac5c2c ac61ea ac7f3e ac82f0 ac86a3 ac87a3 ac88fd ac9085 ac9738 acbc32 acbcb5 acc906 "
+        "accf5c acdfa1 ace4b5 ace6fb acfdec b01831 b019c6 b03495 b035b5 b03f64 b0481a b065bd "
+        "b067b5 b0702d b07219 b08c75 b09200 b09fba b0bba9 b0be83 b0ca68 b0d576 b0de28 b0e5ef "
+        "b0e5f9 b0ec69 b0f1d8 b418d1 b41974 b41bb0 b440a4 b44bd2 b45575 b456e3 b45976 b485e1 "
+        "b48b19 b496a5 b49cdf b4aec1 b4f0ab b4f61c b4fa48 b8011f b80533 b8098a b8144d b817c2 "
+        "b8211c b8220c b82aa9 b8374a b83c28 b841a4 b844d9 b845eb b8496d b84fa7 b853ac b85d0a "
+        "b8634d b8782e b87bc5 b881fa b88d12 b89047 b8b2f8 b8c111 b8c75d b8e60c b8e856 b8f12a "
+        "b8f6b1 b8ff61 bc0963 bc1827 bc2a51 bc37d3 bc3baf bc4cc4 bc4f2d bc52b7 bc5436 bc6778 "
+        "bc6c21 bc74ea bc804e bc89a7 bc89c1 bc926b bc9f58 bc9fef bca5a9 bca920 bcb863 bcbb58 "
+        "bcd074 bce143 bcec5d bcfed9 c01754 c01ada c02c5c c04442 c06394 c06c0c c0847a c0956d "
+        "c09ad0 c09f42 c0a53e c0a600 c0b22f c0b658 c0c7db c0ccf8 c0cecd c0d012 c0e862 c0f2fb "
+        "c40b31 c41234 c41411 c4168f c42ad0 c42c03 c435d9 c4491b c4524f c45bac c4618b c48466 "
+        "c484fc c4910c c49880 c4acaa c4b301 c4b349 c4c17d c4c36b c4eb81 c4f445 c4f7c1 c81ee7 "
+        "c81fe8 c82a14 c8334b c83c85 c869cd c86f1d c8806d c88550 c889f3 c8b1cd c8b5b7 c8bcc8 "
+        "c8d083 c8e0eb c8f650 cc088d cc08e0 cc08fa cc115a cc20e8 cc22fe cc25ef cc2746 cc29f5 "
+        "cc2db7 cc3f36 cc4463 cc4b04 cc6023 cc660a cc68e0 cc69fa cc722a cc785f cc808f cc817d "
+        "ccbe61 ccc760 ccc95d ccd281 d0034b d011e5 d023db d02598 d02b20 d03311 d03e07 d03faa "
+        "d04d86 d04f7e d058a5 d06544 d06b78 d0817a d0880c d09282 d0a637 d0b324 d0c050 d0c5f3 "
+        "d0d23c d0d2b0 d0d49f d0dad7 d0e140 d0e581 d40cfd d40f9e d4126e d42dcc d42fca d440cf "
+        "d446e1 d45763 d4619d d461da d463c0 d468aa d48e83 d4909c d49a20 d4a33d d4c9d7 d4ce40 "
+        "d4dccd d4f46f d4fb8e d4ff1a d8004d d81c79 d81d72 d83062 d846ce d84c90 d87475 d88f76 "
+        "d89695 d89e3f d8a25e d8bb2c d8be1f d8cf9c d8d1cb d8dc40 d8de3a d8e593 dc080f dc0c5c "
+        "dc1057 dc2b2a dc2b61 dc3714 dc415f dc45b8 dc5285 dc5392 dc56e7 dc6dbc dc71d0 dc8084 "
+        "dc86d8 dc9396 dc9566 dc9b9c dc9e8f dca4ca dca904 dcb54f dcd3a2 dce541 dcf4ca e02611 "
+        "e02b96 e0338e e05f45 e06678 e06d17 e0897e e0925c e0accb e0b52d e0b55f e0b9ba e0ba78 "
+        "e0bda0 e0bfb2 e0c3ea e0c767 e0c97a e0eb40 e0f5c6 e0f847 e4013b e425e7 e42b34 e42f37 "
+        "e44389 e450eb e45341 e47010 e47684 e48b7f e490fd e498d6 e49a79 e49adc e49c67 e4b16c "
+        "e4b2fb e4c0fe e4c63d e4ce8f e4e0a6 e4e4ab e8040b e80688 e81cd8 e83617 e84a78 e85f02 "
+        "e87865 e87f95 e8802e e88152 e8854b e88d28 e898ee e8a730 e8b2ac e8c386 e8fbe9 e8febe "
+        "e8fff4 ec0d51 ec2651 ec28d3 ec2c0d ec2c73 ec2ce2 ec3586 ec42cc ec4654 ec7379 ec8150 "
+        "ec852f ec97a2 eca907 ecadb8 ecced7 ecd508 ecdcaa ece60e ece9d2 ecff3a f004e1 f01898 "
+        "f01fc7 f02475 f027a0 f02f4b f02fba f040d9 f05cd5 f0766f f07807 f07960 f0989d f099b6 "
+        "f099bf f0a35a f0b0e7 f0b3ec f0b479 f0c1f1 f0c371 f0c725 f0cba1 f0d1a9 f0d31f f0d635 "
+        "f0d793 f0dbe2 f0dbf8 f0dce2 f0ee7a f0f61c f40616 f40e01 f40f24 f41ba1 f421ca f431c3 "
+        "f433b7 f434f0 f437b7 f439a6 f45293 f45c89 f465a6 f478ac f481c4 f4a1a6 f4a310 f4afe7 "
+        "f4b599 f4beec f4cbe7 f4d488 f4dbe3 f4e8c7 f4f15a f4f951 f4fe3e f80377 f81093 f81e49 "
+        "f81edf f82793 f82ae2 f82d7c f83880 f84288 f84d89 f84e73 f86214 f8665a f86fc1 f871a6 "
+        "f873df f87d76 f887f1 f895ea f8b1dd f8c3cc f8cb15 f8d3f0 f8e252 f8e5ce f8e94e f8f58c "
+        "f8ffc2 fc183c fc1d43 fc253f fc2a9c fc315d fc47d8 fc4ea4 fc5557 fc66cf fc8827 fc9ca7 "
+        "fc9dd2 fca5c8 fcaa81 fcb214 fcb6d8 fcd848 fce26c fce998 fcfc48 "
+    ),
+    "Google": (
+        "001a11 00f620 04006e 04c8b0 088bc8 089e08 08b4b1 0cc413 10d9a2 14223b 14c14e 1c53f9 "
+        "1cf29a 201f3b 203389 20dfb9 20f094 240588 242934 24952f 24e50f 28bd89 30e044 30fd38 "
+        "343916 34c7e9 34ddcc 3886f7 388b59 38eec4 3c286d 3c3174 3c5ab4 3c8d20 40a44a 44070b "
+        "441030 44bb3b 48d6d5 4c80fb 546009 546749 582429 58cb52 5c337b 60415a 60706c 60b76e "
+        "649d38 68f017 70287d 703acb 747446 7c19e3 7c2ebd 7cd95c 84a824 883d24 88541f 88c344 "
+        "900cc8 90cafa 941dd4 944560 9495a0 94eb2c 94fc9a 983a1f 9898fb 98d293 9c4f5f a0b15c "
+        "a47733 a8fb45 ac3eb1 ac6784 ace6bb b02a43 b06a41 b09cb2 b0d5fb b0e4d5 b41324 b423a2 "
+        "b87bd4 b8db38 b8f4a4 bcdf58 c01c6a c82add cca7c1 ccf411 d43a2c d4f547 d86c63 d88c79 "
+        "d8eb46 daa119 dce55b e01adf e45e1b e4f042 e84eba e8d52b f05c77 f072ea f0ef86 f0f832 "
+        "f40304 f47d8f f4f5d8 f4f5e8 f80ff9 f81a2b f88fca fc4116 fc915d "
+    ),
+    "索尼": (
+        "000095 00014a 00041f 000ad9 000e07 000fde 0012ee 001315 0013a9 0015c1 001620 0016b8 "
+        "001813 001963 0019c5 001a75 001a80 001b59 001ca4 001d0d 001d28 001dba 001e45 001edc "
+        "001fa7 001fe4 00219e 002298 0022a6 002345 0023f1 00248d 0024be 0024ef 0025e7 00d9d1 "
+        "00e421 00eb2d 045d4b 04f778 080046 0c7043 0cfe45 104fa8 143fa6 18002d 1c7b21 205476 "
+        "2421ab 280dfc 283f69 2840dd 2c97ed 2c9e00 2ccc44 3017c8 303926 307512 30a8db 30f9ed "
+        "38184c 387862 3c01ef 3c0771 3c38f4 402ba1 4040a7 40b837 44746c 44d4e0 4c21d0 50125c "
+        "50b03b 54263d 544249 5453ed 54e6fd 58170c 581862 584822 5c843c 5c9666 5cb524 68286c "
+        "68764f 6c0e0d 6c23b9 6cb227 702605 70662a 709e29 78843c 78c881 78e04d 8099e7 8400d2 "
+        "848edf 84c7ea 84e657 88c9e8 8c6422 904748 90c115 94ce2c 94db56 98fa2e 9c37cb 9c5cf9 "
+        "a0e453 a8e3ee ac800a ac9b0a b40ad8 b41f4d b4527d b4527e b8f934 bc3329 bc60a7 bc6e64 "
+        "c0151b c43abe c84aa0 c863f1 cc988b d05162 d4389c d4f7d5 d8d43c e063e5 e86e3a ec748c "
+        "f0bf97 f46412 f8461c f84e17 f8d0ac fc0fe6 fcca40 fcf152 "
+    ),
+    "诺基亚": (
+        "0002ee 000be1 000eed 000fbb 0010b3 00119f 001262 001370 0013fd 0014a7 00152a 0015a0 "
+        "0015de 00164e 0016bc 00174b 0017b0 00180f 001842 00188d 0018c5 00192d 00194f 001979 "
+        "00198f 0019b7 001a16 001a89 001adc 001b33 001baf 001bee 001c35 001c9a 001cd4 001cd6 "
+        "001d3b 001d6e 001d98 001de9 001dfd 001e3a 001e3b 001ea3 001ea4 001f00 001f01 001f5c "
+        "001f5d 001fde 001fdf 002108 002109 0021aa 0021ab 0021fc 0021fe 002265 002266 0022fc "
+        "0022fd 0023b4 002403 002404 00247c 00247d 002547 002548 0025cf 0025d0 002668 002669 "
+        "0026cc 003126 004043 005e0c 006168 0077e4 007839 00bd3a 00d0f6 00e003 0425f0 043d6e "
+        "045665 045a95 04a526 04a82a 04c241 04f128 08299e 08474c 0847d0 089bb9 089c86 0c354f "
+        "0c3623 0c4b48 0c54b9 0c7c28 0c8832 0cc66a 0cddef 1005e1 104738 107bce 108a7b 109826 "
+        "10e878 10f9ee 140f42 141826 143605 143e60 1455b9 147bac 14c126 181456 1814ae 184e03 "
+        "185345 185b00 1886ac 1886c3 18c300 18e215 1c2a8b 1c3b62 1cea1b 203956 205e97 207852 "
+        "20d607 20de1e 20e09c 20f44f 242124 2478ef 24de8a 24f68d 2803e6 2847aa 286fb9 2874f5 "
+        "28d1af 2c5a05 2c6f37 2cc1f4 2ccc15 2cd2e7 3000fc 302364 303855 30fe31 347e39 34aa99 "
+        "34c803 34ce69 38192f 3839dd 38521a 38a067 3c155a 3c189f 3c1a65 3c25d7 3c363d 3cbd69 "
+        "3cc243 3cf72a 40486e 405582 407a80 407c7d 409b21 40a53b 40e1e4 40e4c6 4422aa 44917c "
+        "44ce1d 48417b 48dcfb 48ec5b 48f7f1 48f8e1 4c2113 4c2578 4c62cd 4c6af6 4c7f62 4cc94f "
+        "4cd3af 500238 502d1d 503d7f 504061 50523b 50a0a4 50e0ef 544408 547975 549f06 54fa96 "
+        "5807f8 58306e 5c57c8 5c76d5 5c8382 5ce7a0 608fa4 609849 60a8fe 60c9aa 60d89c 645647 "
+        "64d315 64dbf7 68a34f 68ab09 68ddd9 6c0d34 6c22f7 6c6286 6c9188 6c9b02 6ca780 6ca928 "
+        "6caee3 6cc4d5 6ce907 6cf712 702526 708d09 7411a0 748a28 78034f 781735 781f7c 782eef "
+        "783486 783ea1 78923e 78bb5c 78ca04 78f9b4 7c41a2 7c8530 7caf77 80501b 80ab4d 80b946 "
+        "84262b 8439fc 846991 846ebc 84dbfc 8818f1 8844f6 88517a 88b362 8c0c87 8c7a00 8c83df "
+        "8c90d3 8cf773 903aa0 9075bc 90a365 90c119 90cf15 90d20b 90ece3 90f04c 940070 941787 "
+        "942053 943af0 944fdb 945dbf 94aa07 94abfe 94b819 94e98c 94ee9f 980a4b 98865d 98b039 "
+        "9c1874 9c47f4 9c4a7b 9c5467 9ca389 9ccad9 9ce041 9cf155 a028ed a04e04 a067d6 a071a9 "
+        "a091ca a09cc2 a0c98b a0f419 a0fffd a40853 a47760 a47b2c a481ee a492cb a4bd7e a4e31b "
+        "a4e731 a4fca1 a4ff95 a81378 a82316 a824b8 a83e0e a84481 a87b39 a87e33 a89ad7 a8cc6f "
+        "a8e018 a8e5ec a8fb40 ac5775 ac606f ac6460 ac81f3 ac8fa9 ac8ff8 ac932f b0358d b05ce5 "
+        "b0700d b0754d b0d1d6 b41d62 b4636f b81904 b851a9 b8977a b8d5ad bc024a bc1541 bc515f "
+        "bc52b4 bc6b4d bc8d0e bc9388 bcc436 bcc6db c010b1 c014b8 c02e1d c038f9 c04121 c0544d "
+        "c064c6 c4084a c43884 c83d97 c8727e c8979f c8d10b c8df7c cc58c7 cc5eff cc66b2 cc874a "
+        "cc89fd cc9eca ccdede cced21 d0484f d0db32 d44d77 d45d42 d49398 d4b6c9 d4c1fc d4cbaf "
+        "d4e33f d82a7e d87533 d89ac1 d8efcd dc3ef8 dc8d8a dc9fa4 dca120 dcb082 dcc793 dcd9ae "
+        "dcf110 e01f2b e01f34 e01fed e02967 e09e2d e0a670 e0cb19 e42b79 e44164 e4729d e48184 "
+        "e4d436 e4ec10 e8150e e886cf e89363 e89f39 e8cba1 e8f375 e8f8d0 ec0c96 ec4269 ec8e12 "
+        "ec9b5b ecf35b f06c73 f0b11d f48e09 f4f5a5 f81308 f82111 f82229 f85c4d f85f2a f89b6e "
+        "f8adcb f8bae6 fc1ca1 fc2faa fc4a47 fc923b fce557 "
+    ),
+    "HTC": (
+        "00092d 002376 00eebd 04c23e 188796 1cb094 2c8a72 38e7d8 404e36 502e5c 64a769 74f61c "
+        "7c6193 800184 807abf 847a88 902155 90e7c4 980d2e a0f450 a826d9 ac3743 b4cef6 bccfcc "
+        "d40b1a d4206d d8b377 e899c4 f8db7f "
+    ),
+    "华硕": (
+        "00040f 000c6e 000ea6 00112f 0011d8 0013d4 0015f2 001731 0018f3 001a92 001bfc 001d60 "
+        "001e8c 001fc6 002215 002354 00248c 002618 00e018 04421a 049226 04d4c4 04d9f5 08606e "
+        "086266 08bfb8 0c9d92 107b44 107c61 10bf48 10c37b 14dae9 14dda9 1831bf 1c872c 1cb72c "
+        "20cf30 244bfe 2c4d54 2c56dc 2cfda1 305a3a 3085a9 30c599 3497f6 382c4a 38d547 3c7c3f "
+        "40167e 40b076 4440ab 485b39 4cedfb 50465d 50ebf6 5404a6 54a050 581122 6045cb 60a44c "
+        "60cf84 704d7b 708bcd 74d02b 7824af 7c10c9 88d7f6 90e6ba 9c5c8e a036bc a0ad9f a85e45 "
+        "ac220b ac9e17 b06ebf b082e2 bcaec5 bcbf2e bcee7b bcfce7 c86000 c87f54 cc28aa d017c2 "
+        "d45d64 d850e6 e03f49 e0cb4e e89c25 f02f74 f07959 f46d04 f832e4 fc3497 fcc233 "
+    ),
+    "戴尔": (
+        "000097 000144 00065b 000874 000bdb 000d56 000f1f 001143 00123f 001248 001372 001422 "
+        "001530 0015c5 0016f0 00188b 0019b9 001aa0 001c23 001d09 001e4f 001ec9 002170 00219b "
+        "002219 0023ae 0024e8 002564 0025bd 0026b9 004e01 006048 00b0d0 00be43 00c04f 0464fa "
+        "04bf1b 04ef61 08001b 089204 0c29ef 106530 107d1a 109819 109836 141877 149ecf 14b31f "
+        "14feb5 180373 185a58 1866da 18a99b 18dbf2 18fb7b 1c4024 1c721d 20040f 204747 208810 "
+        "2453ed 246e96 247152 24b6fd 2800af 28f10e 2cea7f 30d042 3417eb 3448ed 34735a 3479df "
+        "34e6d7 381428 38ff59 3c25f8 3c2c30 405cfd 40ba09 44a842 484d7e 4890f0 4c7625 4cc5d9 "
+        "4cd717 4cd98f 509a4c 544810 549f35 54bf64 588a5a 5c260a 5cf9dd 601895 605b30 64006a "
+        "64b94e 684f64 6c2b59 6c3c8c 70b5e8 747827 74867a 7486e2 74e6e2 782bcb 7845c4 78ac44 "
+        "7cc95a 801844 842b2b 845c31 847beb 848f69 886fd4 8c04ba 8c47be 8ccf09 8ce9ff 8cec4b "
+        "908d6e 90b11c 94105a 9840bb 989096 98e743 a02919 a41f72 a44cc8 a4badb a4bb6d a83ca5 "
+        "a89969 ac1a3d ac91a1 acb480 b04f13 b07b25 b083fe b44506 b4e10f b4e9b8 b82a72 b88584 "
+        "b8ac6f b8ca3a b8cb29 bc305b c025a5 c03eba c0470e c45ab1 c4cbe1 c4d6d3 c81f66 c84bd6 "
+        "c8f750 cc483a cc96e5 ccc5e5 d0431e d0460c d067e5 d08e79 d09466 d0c1b5 d481d7 d4a2cd "
+        "d4ae52 d4bed7 d4bed9 d89ef3 d8d090 dcf401 e0d848 e0db55 e4434b e454e8 e4b97a e4f004 "
+        "e8655f e8b265 e8b5d0 e8cf83 ec2a72 ecf4bb f01faf f04da2 f0d4e2 f40270 f48e38 f4ee08 "
+        "f884d0 f8b156 f8bc12 f8cab8 f8db88 fc4cea "
+    ),
+    "惠普": (
+        "0001e6 0001e7 0002a5 0004ea 000802 000883 0008c7 000a57 000b86 000bcd 000d9d 000e7f "
+        "000eb3 000f20 000f61 001083 0010e3 00110a 001185 001279 001321 001438 0014c2 001560 "
+        "001635 001708 0017a4 001871 0018fe 0019bb 001a1e 001a4b 001b78 001cc4 001e0b 001f29 "
+        "00215a 002264 00237d 00246c 002481 0025b3 002655 00306e 0030c1 004e35 00508b 0060b0 "
+        "0068eb 00805f 0080a0 009c02 00c84e 00fd45 040973 040e3c 047179 04bd88 080009 081814 "
+        "082e5f 089734 08f1ea 0c12ad 0c37f7 0c975f 101d6e 101f74 104f58 10604b 1062e5 10b676 "
+        "10e7c6 1402ec 1458d0 147649 147e19 14abec 14cb19 186024 186472 187a3b 18a905 18d3cf "
+        "18db88 1c28af 1c3003 1c98ec 1cc1de 204c03 20677c 209cb4 20a6cd 2462ce 246a0e 24be05 "
+        "24dec6 24f27f 24fbe3 288023 28924a 28c5c8 28de65 2c233a 2c27d7 2c4138 2c44fd 2c58b9 "
+        "2c59e5 2c768a 30138b 301c22 3024a9 303fbb 308d99 30e171 30f65d 34033d 343a20 3464a9 "
+        "348a12 34c515 34fcb9 3810f0 3816b3 3817c3 3821c7 3822e2 3863bb 389e4c 38bd7a 38ca84 "
+        "38eaa7 3c4a92 3c5282 3ca82a 3cd92b 3ce86e 40a8f0 40b034 40b93c 40e3d6 441244 441ea1 "
+        "443192 4448c1 445bed 480020 480fcf 482f6b 484ae9 489ebd 489ecb 48b4c3 48ba4e 48df37 "
+        "48ea62 4caea3 4ccf7c 4cd546 4cd587 5065f3 508140 50e4e0 54778a 548028 54d7e3 54f0b1 "
+        "5820b1 586d0c 5c60ba 5c8a38 5ca47d 5cb901 5cba2c 5ced8c 6025ed 6026ef 643150 644ed7 "
+        "645106 64e881 6828cf 685134 68b599 6c02e0 6c0b5e 6c3be5 6cc217 6cc49f 6cf37f 70106f "
+        "703a0e 705a0f 709620 743cde 74460d 7446a0 749e75 74da78 784859 78acc0 78e3b5 78e7d1 "
+        "7c4d8f 7c573c 7c5758 7ca62a 7ca8ec 8030e0 808db7 80c16e 80ce62 80e82c 842afd 843497 "
+        "846993 84a93e 84d47e 88225b 882510 883a30 8851fb 88e9a4 8c7909 8c85c1 8cdcd4 9020c2 "
+        "904c81 9051f8 941882 943fc2 9440c9 9457a5 9460d5 946424 94b40f 94f128 94ff06 984be1 "
+        "988f00 98e7f4 98f2b3 9c1c12 9c3708 9c7bef 9c8cd8 9c8e99 9cb654 9cbca6 9cdab7 9cdc71 "
+        "a01d48 a025d7 a02bb8 a0481c a08cfd a0a001 a0b3cc a0d3c1 a40e75 a43fa7 a45d36 a852d4 "
+        "a85bf7 a8b13b a8ba25 a8bd27 ac162d aca31e ace2d3 acf466 b00cd1 b01f8c b0227a b05ada "
+        "b05cda b0a5b3 b0b867 b45d50 b47af1 b499ba b4b52f b4b686 b4e25b b83184 b8374b b837b2 "
+        "b83865 b83a5a b86ce0 b88303 b88788 b8af67 b8d4e7 bc0ff3 bc9fe4 bcd7a5 bce92f bceafa "
+        "c01803 c4346b c46516 c85acf c8b5ad c8cbb8 c8d3ff c8d9d2 cc3e5f cc88c7 ccd083 d015a6 "
+        "d04dc6 d06726 d07e28 d0ad08 d0bf9c d0d3e0 d41972 d48564 d4c9ef d4e053 d4e071 d4f5ef "
+        "d85cfe d89403 d89d67 d8b1de d8c7c8 d8d385 dc4a3e dc680c dcb7ac dcb87d e0071b e070ea "
+        "e073e7 e4115b e4de40 e4e749 e81098 e81ca5 e82689 e83935 e8d8d1 e8f724 ec0273 ec1b5f "
+        "ec33cc ec50aa ec6794 ec7cba ec8eb5 ec9a74 ec9b8b ecb1d7 ecb293 ecebb8 ecfcc6 f01aa0 "
+        "f04ea4 f05c19 f061c0 f0921c f0d018 f40343 f42e7f f430b9 f43909 f49ab1 f4ce46 f4e1fc "
+        "f80dac f860f0 f8b46a f8edfc fc15b4 fc3fdb fc7ff1 "
+    ),
+    "微软": (
+        "0003ff 000d3a 00125a 00155d 0017fa 001dd8 002248 0025ae 0050f2 042728 08357d 0c1b7b "
+        "0c3526 0c413e 0ce725 102f6b 107a2a 10c735 149a10 14cb65 1c1adf 1c8f0c 201642 206274 "
+        "20a99b 2816a8 281878 28ea0b 2c2997 2c5491 300d43 3059b7 38256b 3833c5 38563d 38f23e "
+        "3c8375 3cfa06 401277 408e2c 441622 485073 487b2f 4886e8 4c0bbe 4c3bdf 501ac5 544c8a "
+        "587961 5882a8 5cba37 5cca1a 6045bd 607edd 642f4f 686ce6 68f7d8 6c1544 6c2483 6c2779 "
+        "6c5d3a 6c8fb5 70a8a5 70bc10 70f8ae 74761f 74c412 74d809 74e28c 74e517 78862e 7c1e52 "
+        "7c6d12 7cc0aa 7ced8d 80c5e6 845733 8463d6 84b1e2 9020d7 906aeb 949aa9 985fd3 987a14 "
+        "9c6c15 9caa1b a04a5e a085fc a4516f a88c3e ac8ebd b4ae2b b4e1c4 b831b5 b84fd5 b85c5c "
+        "b8ba66 bc8385 c0335e c0d6d5 c461c7 c49ded c4c00a c4cb76 c83f26 c89665 ca125c cc0dcb "
+        "cc60c8 cc7645 ccaa00 ccb0b3 d0929e d48f33 d8e2df dc9840 dcb4c4 e0dd4b e42aac e498d1 "
+        "e4fade e4fb1e e4fed4 e8a72f e8f673 ec4684 ec59e7 ec8350 f01dbc f06e0b f46ad7 f8a986 "
+        "fc8c11 "
+    ),
+    "树莓派": (
+        "28cdc1 2ccf67 3a3541 88a29e 98fe54 b827eb d83add dca632 e45f01 "
+    ),
+    "TP-Link": (
+        "000aeb 001478 0019e0 001d0f 002127 0023cd 002586 002719 003192 005f67 040f66 04c845 "
+        "04f9f8 081f71 085700 0c4b54 0c722c 0c8063 0c8268 0cef15 1027f5 105a95 10feed 147590 "
+        "148692 14cc20 14cf92 14d864 14e6e4 14ebb6 186945 18a6f7 18d6c7 18f22c 1c3bf3 1c4419 "
+        "1c61b4 1cf3a3 1cfa68 202351 203626 206be7 20dce6 20e15d 242fd0 245a5f 246968 282cb2 "
+        "2887ba 289104 28ee52 2c79be 306893 30b49e 30b5c2 30de4b 30fc68 3460f9 349672 34b126 "
+        "34bcc3 34e894 34f716 388345 3c06a7 3c46d8 3c52a1 3c64cf 3c6a48 3c6ad2 3c7895 3c846a "
+        "40169f 403f8c 409595 40ae30 40c03a 40ed00 446690 44b32d 480eec 482254 485f08 487d2e "
+        "48c381 4c10d5 503dd1 503eaa 5091e3 50bd5f 50c7bf 50d4f7 50fa84 547595 54a703 54af97 "
+        "54c80f 54d299 54e6fc 54eb06 58044f 584120 58d812 5c628b 5c63bf 5c899a 5ca64f 5ca6e6 "
+        "5ce931 60156f 60292b 6032b1 603a7c 6083e7 60a3e3 60a4b7 60e327 645601 6466b3 646e97 "
+        "647002 687724 687ff0 68bae6 68ddb7 68ff7b 6c4cbc 6c5ab0 6cb158 6ce873 704f57 7405a5 "
+        "743989 74da88 74ea3a 74fece 782051 7844fd 78605b 788cb5 78a106 78c05a 7c8bca 7cb59b "
+        "7cc2c6 7cf17e 803c04 808917 808f1d 80ae54 80ea07 8416f9 84b890 84d81b 882593 889986 "
+        "8c210a 8c86dd 8c902d 8ca6df 901f94 909a4a 90ae1b 90f652 940c6d 94d9b3 94ef50 98038e "
+        "98254a 984827 9897cc 98ba5f 98dac4 98ded0 9c216a 9c4782 9c5322 9ca2f4 9ca615 a0f3c1 "
+        "a41a3a a42bb0 a8154d a82948 a829dc a842a1 a8574e a86e84 ac15a2 ac84c6 aca7f1 b01921 "
+        "b0487a b04e26 b09575 b0958e b0a7b9 b0be76 b0d4e6 b45bd1 b4b024 b4c0c3 b8f883 b8fbb3 "
+        "bc071d bc4699 bcd177 bcd849 c006c3 c025e9 c03a55 c04a00 c06118 c076b3 c0c9e3 c0e42d "
+        "c46e1f c47154 c4e984 cc08fb cc32e5 cc3429 cc68b6 ccbabd d02791 d03745 d05d01 d076e7 "
+        "d0c7c0 d4016d d46e0e d4d6df d807b6 d80d17 d8150d d84489 d84732 d85d4c d8f12e dc0077 "
+        "dc6279 dcfe18 e005c5 e0280a e0d362 e443cf e4c32a e4d332 e4fac4 e848b8 e894f6 e8de27 "
+        "ec086b ec172f ec26ca ec6073 ec750c ec888f ecb931 f0090d f0a731 f0f336 f42a7d f42adc "
+        "f46d2f f483cd f4848d f4ec38 f4f26d f4f50b f81a67 f86fb0 f88c21 f8c903 f8ce21 f8d111 "
+        "fcd733 "
+    ),
+    "水星": (
+        "004bf3 005cc2 044ba5 10634b 1c60de 24698e 386b1c 44f971 488ad2 4c7766 4c83fe 4cb7e0 "
+        "503aa0 508965 5cde34 640dce 6c5940 8cf228 90769f bc54fc bc5ff6 c0252f c0a5dd c8e7d8 "
+        "d02516 d48409 e4f3f5 f4ee14 "
+    ),
+    "腾达": (
+        "0495e6 0840f3 0c8509 186fa7 500ff5 502b73 50da9e 5838dc 58d9d5 74ddf0 809fe4 8c0528 "
+        "8c44bb ac4e74 b0dfc1 b40f3b b83a08 bc6c96 c83a35 cc2d21 d83214 e86301 e865d4 "
+    ),
+    "H3C": (
+        "000fe2 002389 00bed5 00ddb6 0440a9 04896d 04a959 04d7a5 083a38 083be9 08688d 0c2779 "
+        "0c3afa 0cda41 101965 103f8c 105eae 1090fa 109f4f 10b65e 14517e 148477 14962d 182162 "
+        "18c009 1c9468 1cab34 2419a5 24ba79 28c97a 28e424 2c4c7d 2ce187 305f77 307bac 30809b "
+        "30b037 30c6d7 30f527 346b5b 34ca81 34dc99 3822d6 3890fe 3891d5 3897d6 38a91c 38ad8e "
+        "38adbe 3c8c40 3cd2e5 3ce5a6 3cf5cc 40734d 4077a9 40fe95 441afa 447609 487397 487ada "
+        "48bd3d 4ce20c 4ce9e4 5098b8 50da00 542bde 54c6ff 5866ba 586ab1 58b38f 58c7ac 5ca721 "
+        "5cc999 5cdd70 5cf796 600b03 60da83 60db15 642fc7 681977 689320 6c8720 6ce2d3 6ce5f7 "
+        "702ad7 703aa6 703d15 7057bf 708185 70baef 70c6dd 70f96d 741b13 741f4a 74258a 743a20 "
+        "7449d2 74504e 7485c4 74adcb 74d6cb 74eac8 74eacb 782c29 78a13e 78aa82 78ed25 7c1795 "
+        "7c1e06 7c6ad7 7c7a3c 7cde78 80616c 80e455 80f62e 84413c 846569 84d931 882a5e 88df9e "
+        "8c946a 8c96a5 900a75 9023b4 903f86 905d7c 90742e 90e710 90f7b2 94282e 94292f 943bb0 "
+        "94a6d8 94a748 982044 9884c1 98a92d 98c5b3 98f181 9c061b 9c0971 9c54c2 9ce895 a069d9 "
+        "a4fa76 a8c98a ac7409 acce92 b04414 b0f963 b4d7db b845f4 b8d4f7 bc2247 bc2492 bc31e2 "
+        "bc5a34 bcd0eb c40778 c4c063 c4cad9 d0792f d425de d461fe d4a23d d8d7f3 dc6555 dcda80 "
+        "e48429 e815fe e878ee eccd4c ecda59 f01090 f47488 f4e975 f8388d fc609b "
+    ),
+    "锐捷": (
+        "0011ad 00749c 105f02 10823d 14144b 28d0f5 300d9e 4881d4 4c4968 541651 5423e3 58696c "
+        "58b4bb 7042d3 70856c 7085c4 7408aa 78ecb5 800588 8cdd30 984a6b 9c2ba6 9cce88 c0a476 "
+        "c0b8e6 c470ab c4b25b c8cd55 ccdf02 d43127 d8332a e05d54 ecb970 f0748d fc599f "
+    ),
+    "Ubiquiti": (
+        "00156d 002722 0418d6 0cea14 18e829 1c0b8b 1c6a1b 245a4c 24a43c 28704e 2ce5bd 44d9e7 "
+        "58d61f 602232 682e3c 687251 68d79a 6c63f8 70a741 7483c2 74acb9 74f92c 74fa29 784558 "
+        "788a20 802aa8 847848 8c3066 8cede1 9041b2 942a6f 9c05d6 a4f8ff a89c6c ac8ba9 b4fbe4 "
+        "cc35d9 d021f9 d489c1 d8b370 d8c262 dc9fdb e063da e43883 f09fc2 f492bf f4e2c6 fcecda "
+    ),
+    "网件": (
+        "00095b 000fb5 00146c 00184d 001b2f 001e2a 001f33 00223f 0024b2 0026f2 008ef2 04a151 "
+        "08028e 0836c9 08bd43 100c6b 100d7f 10da43 1459c0 200cc8 204e7f 20e52a 288088 289401 "
+        "28c68e 2c3033 2cb05d 30469a 3498b5 3894ed 3c3786 405d82 4494fc 44a56e 4c60de 504a6e "
+        "506a03 54077d 6cb0ce 6ccdd6 744401 78d294 803773 80cc9c 841b5e 8c3bad 8cf67d 941865 "
+        "943b22 94a67e 9c3dcf 9cc9eb 9cd36d a00460 a021b7 a040a0 a06391 a42b8c b03956 b07fb9 "
+        "b0b98a bca511 c03f0e c0ffd4 c40415 c43dc7 c8102f c89e43 cc40d0 dcef09 e0469a e046ee "
+        "e091f5 e0c250 e4f4c6 e8fcaf f87394 "
+    ),
+    "D-Link": (
+        "00055d 000d88 000f3d 001195 001346 0015e9 00179a 00195b 001b11 001cf0 001e58 002191 "
+        "0022b0 002401 00265a 0050ba 0080c8 00ad24 04bad6 085a11 0c0e76 0cb6d2 1062eb 10bef5 "
+        "14d64d 180f76 1c5f2b 1c7ee5 1caff7 1cbdb9 28107b 283b82 34029c 340804 340a33 3c1e04 "
+        "3c3332 4086cb 409bcd 48ee0c 54b80a 58d56e 5cd998 60634c 642943 6c198f 6c7220 7062b8 "
+        "74dada 78321b 78542e 7898e8 802689 84c9b2 8876b9 908d78 9094e4 9cd643 a09f7a a0a3f0 "
+        "a0ab1b a42a95 a8637d acf1df b0c554 b437d8 b8a386 bc0f9a bc2228 bcf685 c0a0bb c412f5 "
+        "c4a81d c4e90a c8787d c8be19 c8d3a3 ccb255 d032c3 d8fee3 dceae7 e01cfc e46f13 e8cc18 "
+        "ec2280 ecade0 f07d68 f0b4d2 f48ceb f8e903 fc7516 "
+    ),
+    "思科": (
+        "00000c 000142 000143 000163 000164 000196 000197 0001c7 0001c9 000216 000217 00023d "
+        "00024a 00024b 00027d 00027e 0002b9 0002ba 0002fc 0002fd 000331 000332 00036b 00036c "
+        "00039f 0003a0 0003e3 0003e4 0003fd 0003fe 000427 000428 00044d 00044e 00046d 00046e "
+        "00049a 00049b 0004c0 0004c1 0004dd 0004de 000500 000501 000531 000532 00055e 00055f "
+        "000573 000574 00059a 00059b 0005dc 0005dd 000628 00062a 000652 000653 00067c 0006c1 "
+        "0006d6 0006d7 0006f6 00070d 00070e 00074f 000750 00077d 000784 000785 0007b3 0007b4 "
+        "0007eb 0007ec 000820 000821 00082f 000830 000831 000832 00087c 00087d 0008a3 0008a4 "
+        "0008c2 0008e2 0008e3 000911 000912 000943 000944 00097b 00097c 0009b6 0009b7 0009e8 "
+        "0009e9 000a41 000a42 000a8a 000a8b 000ab7 000ab8 000af3 000af4 000b45 000b46 000b5f "
+        "000b60 000b85 000bbe 000bbf 000bfc 000bfd 000c30 000c31 000c41 000c85 000c86 000cce "
+        "000ccf 000d28 000d29 000d65 000d66 000dbc 000dbd 000dec 000ded 000e08 000e38 000e39 "
+        "000e83 000e84 000ed6 000ed7 000f23 000f24 000f34 000f35 000f66 000f8f 000f90 000ff7 "
+        "000ff8 001007 00100b 00100d 001011 001014 00101f 001029 00102f 001054 001079 00107b "
+        "0010a6 0010f6 0010ff 001120 001121 00115c 00115d 001192 001193 0011bb 0011bc 001200 "
+        "001201 001217 001243 001244 00127f 001280 0012d9 0012da 001310 001319 00131a 00135f "
+        "001360 00137f 001380 0013c3 0013c4 00141b 00141c 001469 00146a 0014a8 0014a9 0014bf "
+        "0014f1 0014f2 00152b 00152c 001562 001563 0015c6 0015c7 0015f9 0015fa 001646 001647 "
+        "00169c 00169d 0016b6 0016c7 0016c8 00170e 00170f 00173b 001759 00175a 001794 001795 "
+        "0017df 0017e0 00180a 001818 001819 001839 001868 001873 001874 0018b9 0018ba 0018f8 "
+        "001906 001907 00192f 001930 001947 001955 001956 0019a9 0019aa 0019e7 0019e8 001a2f "
+        "001a30 001a6c 001a6d 001a70 001aa1 001aa2 001ae2 001ae3 001b0c 001b0d 001b2a 001b2b "
+        "001b53 001b54 001b67 001b8f 001b90 001bd4 001bd5 001bd7 001c0e 001c0f 001c10 001c57 "
+        "001c58 001cb0 001cb1 001cf6 001cf9 001d45 001d46 001d70 001d71 001d7e 001da1 001da2 "
+        "001de5 001de6 001e13 001e14 001e49 001e4a 001e6b 001e79 001e7a 001ebd 001ebe 001ee5 "
+        "001ef6 001ef7 001f26 001f27 001f6c 001f6d 001f9d 001f9e 001fc9 001fca 00211b 00211c "
+        "002129 002155 002156 0021a0 0021a1 0021be 0021d7 0021d8 00220c 00220d 00223a 002255 "
+        "002256 00226b 002290 002291 0022bd 0022be 0022ce 002304 002305 002333 002334 00235d "
+        "00235e 002369 0023ab 0023ac 0023be 0023ea 0023eb 002413 002414 002450 002451 002497 "
+        "002498 0024c3 0024c4 0024f7 0024f9 00252e 002545 002546 002583 002584 00259c 0025b4 "
+        "0025b5 00260a 00260b 002651 002652 002698 002699 0026ca 0026cb 00270c 00270d 002790 "
+        "0027e3 0029c2 002a10 002a6a 002cc8 002f5c 003019 003024 003040 003071 003078 00307b "
+        "003080 003085 003094 003096 0030a3 0030b6 0030f2 003217 00351a 0038df 003a7d 003a98 "
+        "003a99 003a9a 003a9b 003a9c 003c10 00400b 004096 0041d2 00425a 004268 00451d 00500b "
+        "00500f 005014 00502a 00503e 005050 005053 005054 005073 005080 0050a2 0050a7 0050bd "
+        "0050d1 0050e2 0050f0 00562b 0057d2 00596c 0059dc 005d73 005f86 006009 00602f 00603e "
+        "006047 00605c 006070 006083 0062ec 006440 006bf1 006cbc 007278 007686 00778d 007888 "
+        "007e95 0081c4 00841e 008731 008764 008a96 008e73 00900c 009021 00902b 00905f 00906d "
+        "00906f 009086 009092 0090a6 0090ab 0090b1 0090bf 0090d9 0090f2 009ad2 009e1e 00a289 "
+        "00a2ee 00a38e 00a3d1 00a5bf 00a6ca 00a742 00aa6e 00af1f 00b04a 00b064 00b08e 00b0c2 "
+        "00b0e1 00b1e3 00b670 00b771 00b8b3 00bc60 00be75 00bf77 00c164 00c1b1 00c88b 00cae5 "
+        "00ccfc 00d006 00d058 00d063 00d079 00d090 00d097 00d0ba 00d0bb 00d0bc 00d0c0 00d0d3 "
+        "00d0e4 00d0ff 00d6fe 00d78f 00da55 00defb 00df1d 00e014 00e01e 00e034 00e04f 00e08f "
+        "00e0a3 00e0b0 00e0f7 00e0f9 00e0fe 00e16d 00eabd 00ebd5 00eeab 00f28b 00f663 00f82c "
+        "00fcba 00fd22 00fec8 042ae2 0430fa 045fb9 046273 046c9d 0476b0 04a741 04bd97 04c5a4 "
+        "04dad2 04e387 04eb40 04fe7f 080fe5 081735 081ff3 0845d1 084fa9 084ff9 08638a 086a0b "
+        "08711c 087b87 088039 0896ad 089707 08a7e9 08cc68 08cca7 08d09f 08ecf5 08f1b3 08f3fb "
+        "08f4f0 0acd8f 0c1167 0c2643 0c2724 0c6803 0c72fb 0c75bd 0c7bc8 0c8525 0c8ddb 0c9aac "
+        "0caf31 0cd0f8 0cd5d3 0cd996 0cf5a4 1005ca 1006ed 105725 105f49 108ccf 1096c6 10a829 "
+        "10b3c6 10b3d5 10b3d6 10bd18 10e376 10e676 10ea59 10f311 10f920 14169d 141923 148473 "
+        "149f43 14a2a0 14bc68 14e22a 18339d 18550f 185933 1859f5 188090 188b45 188b9d 189c5d "
+        "18e4f3 18e728 18ef63 18f935 1c17d3 1c1d86 1c2226 1c6a7a 1c84a6 1caa07 1cd1e0 1cdea7 "
+        "1cdf0f 1ce587 1ce6c7 1ce85d 1cfc17 200bc5 203706 203a07 204c9e 20aa4b 20bbc0 20cc27 "
+        "20cfae 20dbea 20f120 2401c7 24161b 24169d 242a04 2436da 24374c 246c84 247121 24767d "
+        "247e12 24813b 24b657 24ba23 24d5e4 24d79c 24e9b3 2834a2 285261 286b5c 286f7f 2893fe "
+        "28940f 28ac9e 28affd 28b591 28c7ce 2c01b5 2c0be9 2c1a05 2c3124 2c3311 2c36f8 2c3ecf "
+        "2c3f0b 2c3f38 2c4f52 2c542d 2c5741 2c5a0f 2c658d 2c73a0 2c86d2 2ca2e5 2caba4 2cabeb "
+        "2cd02d 2ce38e 2cf814 2cf89b 3001af 3037a6 303b49 308bb2 30e4db 30f70d 30fefa 341b2d "
+        "3454ef 3456fe 34588a 345da8 346288 346f90 347069 34732d 348818 34a84e 34b883 34bdc8 "
+        "34bdfa 34c3fd 34dbfd 34ed1b 34f8e7 380e4d 381c1a 382056 385f66 388479 3890a5 3891b7 "
+        "38aa09 38c85c 38ed18 38fdf8 3c08f6 3c0e23 3c13cc 3c26e4 3c370c 3c410e 3c510e 3c5731 "
+        "3c5ec3 3c8b7f 3cce73 3cdf1e 3cfeac 40017a 4006d5 400999 401482 4027a8 404244 405539 "
+        "406792 40a6e8 40b5c1 40ce24 40f078 40f49f 40f4ec 4403a7 441a5c 442b03 445829 44643c "
+        "448816 448dd5 44add9 44ae25 44b6be 44c20c 44d3ca 44e08e 44e4d9 4800b3 481ba4 481d70 "
+        "482e72 484487 4870d4 487410 488002 488b0a 4891d5 48a170 48f8b3 4c0082 4c01f7 4c421e "
+        "4c4e35 4c5d3c 4c710c 4c710d 4c776d 4c7a88 4c83de 4ca64d 4cbc48 4cc8a1 4cd0f9 4ce175 "
+        "4ce176 4cec0f 5000e0 500604 5006ab 500f80 5017ff 501cb0 501cbf 502fa8 503955 503de5 "
+        "504921 5057a8 505c88 5061bf 5067ae 507164 508789 50ba84 50f722 544a00 5451de 5475d0 "
+        "54781a 547c69 547fee 5486bc 5488de 548aba 549fc6 54a274 54d46f 580a20 5835d9 58569f "
+        "586d8f 588b1c 588d09 58971e 5897bd 58ac78 58bc27 58bfea 58df59 58f39c 5c0610 5c3192 "
+        "5c3e06 5c5015 5c579b 5c5ac7 5c636c 5c64f1 5c710d 5c838f 5ca48a 5ca62d 5cb12e 5ce176 "
+        "5cfc66 6026aa 602ad0 60735c 60a954 60b9c0 60d178 6400f1 640864 641225 64168d 643aea "
+        "648f3e 649ef3 64a0e7 64ae0c 64d814 64d989 64e950 64f69d 64ff06 680489 6815e4 681c52 "
+        "682c7b 683a1e 683b78 684992 687161 687909 687db4 687f74 6886a7 6887c6 6899cd 689ce2 "
+        "689e0b 68bc0c 68bdab 68cae4 68d972 68e59e 68ee96 68efbd 6c0309 6c03b5 6c13d5 6c2056 "
+        "6c29d2 6c310e 6c410e 6c416a 6c4ef6 6c4fa1 6c504d 6c5e3b 6c6cd3 6c710d 6c7db7 6c7f0c "
+        "6c8bd3 6c8d77 6c9989 6c9ced 6cab05 6cb2ae 6cc3b2 6cd6e3 6cdd30 6cdea9 6cefbd 6cfa89 "
+        "7001b5 700b4f 700f6a 70105c 7018a7 701f53 703509 70617b 70695a 706bb9 706d15 706e6d "
+        "70708b 7079b3 707db9 708105 70a983 70b317 70bc48 70bd96 70c9c6 70ca9b 70d379 70da48 "
+        "70db98 70df2f 70e422 70ea1a 70f096 70f35a 740c2e 7411b2 7426ac 74547d 74860b 7488bb "
+        "748fc2 74a02f 74a2e6 74ad98 74dfb9 74e2e7 7802b1 780cf0 780f81 78119d 7824be 7864a0 "
+        "78725d 788517 78baf9 78bc1a 78da6e 78f1c6 7c0ece 7c210d 7c210e 7c310e 7c62e7 7c69f6 "
+        "7c8767 7c95f3 7cad4f 7cad74 7cb21b 7cb353 7cf880 80248f 80276c 802dbf 806132 806a00 "
+        "80e01d 80e86f 840c6d 843dc6 845a3e 8478ac 847cee 847d7e 84802d 848a8d 848dc7 84b261 "
+        "84b517 84b802 84dd84 84ebef 84f147 84ffc2 881544 881dfc 8843e1 884f59 885a92 887556 "
+        "887abc 88908d 889cad 88f031 88f077 88fc5d 8c142a 8c1e80 8c44a5 8c604f 8c8442 8c8881 "
+        "8c941f 8c9461 8cb50e 8cb64f 905671 9077ee 908593 908855 908a80 90972e 90e95e 90eb50 "
+        "940d4b 9433d8 944667 94aef0 94d469 981888 98a2c0 98c400 98d7e1 98f04c 98fc11 9c098b "
+        "9c3818 9c4dc2 9c4e20 9c5416 9c57ad 9c6697 9ca9b8 9cafca 9cd57d 9ce176 9ce330 a00f37 "
+        "a0239f a0334f a03d6e a03d6f a04e8d a0554f a05911 a09351 a0a47f a0b439 a0bc6f a0c7d2 "
+        "a0cf5b a0e0af a0ecf9 a0f849 a4004e a40cc3 a410b6 a411bb a41875 a44c11 a4530e a45630 "
+        "a46c2a a46e17 a47806 a48873 a4934c a49700 a49bcd a4a24a a4a584 a4b239 a4b439 a4dcd5 "
+        "a80c0d a8469d a84fb1 a89d21 a8b1d4 a8b456 ac17c8 ac2aa1 ac3a67 ac4a56 ac4a67 ac69cf "
+        "ac7a56 ac7e8a aca016 acbcd9 acbdf7 acc3e5 acd31d acd400 acf2c5 acf5e6 b000b4 b01bfc "
+        "b02680 b02b64 b07d47 b08bcf b08bd0 b08d57 b0907e b0a651 b0aa77 b0c53c b0faeb b40216 "
+        "b41489 b44c90 b4a4e3 b4a8b9 b4cadd b4de31 b4df91 b4e9b0 b80756 b8114b b83861 b857d6 "
+        "b8621f b8a377 b8ab61 b8b4c9 b8bebf b8c924 b8fe90 bc1665 bc16f5 bc26c7 bc2ce6 bc3340 "
+        "bc4a56 bc5a56 bc671c bc8d1f bcabf5 bcb1d3 bcb30e bcc493 bcc810 bcd165 bcd295 bcdb09 "
+        "bce712 bcf1f2 bcfaeb c014fe c0255c c02897 c02c17 c0582e c0626b c064e4 c067af c07bbc "
+        "c08b2a c08c60 c0c1c0 c0c687 c0f87f c40acb c4143c c414a2 c418fc c444a0 c44606 c44b31 "
+        "c44d84 c46413 c471fe c47295 c47d4f c47ee0 c48ba3 c4aa43 c4ab4d c4b239 c4b36a c4b9cd "
+        "c4c603 c4d666 c4f7d5 c80084 c828e5 c834e5 c84709 c84c75 c8608f c86340 c878f7 c88234 "
+        "c884a1 c89c1d c8b373 c8d719 c8f9f9 c8fb26 cc03d9 cc0dec cc167e cc36cf cc46d6 cc5a53 "
+        "cc6a33 cc6e2a cc70ed cc79d7 cc7f75 cc7f76 cc8e71 cc9070 cc9891 cc9c3e ccb6c8 ccd342 "
+        "ccd539 ccd8c1 ccdb93 cced4d ccef48 d009c8 d02c39 d0574c d072dc d08543 d0a5a6 d0c282 "
+        "d0c789 d0d0fd d0dc2c d0e042 d0ec35 d42b6f d42c44 d46624 d46a35 d46d50 d47798 d4789b "
+        "d47f35 d48cb5 d4a02a d4ad71 d4adbd d4c93c d4d748 d4e880 d4eb68 d824bd d853ad d862ca "
+        "d867d9 d8b190 dc0539 dc0b09 dc3979 dc5d89 dc774c dc7b94 dc8c37 dca5f4 dcab39 dcbbfa "
+        "dccec1 dcd83b dcead8 dceb94 dcf719 e00eda e02a66 e02f6d e038b0 e0553d e05fb9 e069ba "
+        "e0899d e08c3c e0acf1 e0cbbc e0d173 e0d3b4 e0d491 e4135c e41f7b e4379f e4387e e43a85 "
+        "e448c7 e44e2d e455a8 e462c4 e489ca e4a41c e4aa5d e4c722 e4d3f1 e80462 e80ab9 e84040 "
+        "e85c0a e86549 e879a3 e8b748 e8ba70 e8bce4 e8d322 e8dc6c e8eb34 e8edf3 ec01d5 ec192e "
+        "ec1d8b ec3091 ec4476 eca1cc eca78d ecbb78 ecbd1d ecc018 ecc882 ecce13 ecdd24 ece1a9 "
+        "ecf40c f003bc f01d2d f02572 f02929 f04a02 f07816 f07f06 f09e63 f0b2e5 f0b8f7 f0d805 "
+        "f0f755 f40f1b f41fc2 f43392 f44b2a f44e05 f45bb4 f45fd4 f47470 f47f35 f48974 f4acc1 "
+        "f4b821 f4bd9e f4cfe2 f4dbe6 f4ea67 f4ee31 f80bcb f80f6f f814dd f83918 f84f57 f866f2 "
+        "f868ff f86bd9 f872ea f87a41 f87b20 f89e28 f8a5c5 f8a73a f8b7e2 f8c288 f8c650 f8e57e "
+        "f8e94f fc2120 fc589a fc5b39 fc7288 fc942e fc9947 fcfbfb "
+    ),
+    "海康威视": (
+        "00bc99 040312 04eecd 083bc1 085411 08a189 08cc81 0c75d2 1012fb 1868cb 188025 240f9b "
+        "2428fd 2432ae 244845 24b105 2857be 2ca59c 340962 3c1bf8 40acbf 40b570 4419b6 4447cc "
+        "44a642 48785b 4c1f86 4c62df 4cbd8f 4cf5dc 50e538 548c81 54c415 5803fb 5850ed 5c345b "
+        "64db8b 686dbc 743fc2 80489f 807c62 80beaf 80f5ae 849459 849a40 88de39 8c22d2 8ce748 "
+        "94e1ac 988b0a 989de5 98df82 98f112 a0ff0c a41437 a42902 a44bd9 a4a459 a4d5c2 acb92f "
+        "accb51 b0ff0d b4717e b4a382 bc2978 bc5e33 bc9b5e bcad28 bcbac2 c0517e c056e3 c06ded "
+        "c42f90 c8a702 cc13f3 d4e853 dc07f8 dcd26a e0baad e0ca3c e0df13 e4d58b e8a0ed eca971 "
+        "ecc89c f84dfc fc9ffd "
+    ),
+    "大华": (
+        "08eded 14a78b 202c05 24526a 30ddaa 38af29 3ce36b 3cef8c 401233 407aa4 4c11bf 4c99e8 "
+        "5cf51a 64fd29 6c1c71 74c929 8ce9b4 9002a9 98f9cc 9c1463 a0bd1d a8ca87 b44c3b bc325f "
+        "c0395a c4aac4 d4430e e02efe e0508b e4246c f4b1c2 f8ce07 fc5f49 fcb69d "
+    ),
+    "海信": (
+        "001a95 08674e 08ba5f 08d0b7 10394e 142e43 18300c 188947 1c6932 1c7b23 20beb4 240e1f "
+        "24e271 2cfee2 340aff 38f554 40cd7a 4ca637 587e61 5c3400 64aef1 74d082 88b863 8c9f3b "
+        "903c1d 90cf7d a0004c a062fb a88200 a8a648 ac4afe b84dee bc6010 c40826 c42c4f c48ace "
+        "c80a35 c816bd cc1228 dc9a7d e43bc9 e48a93 ece660 fc5703 "
+    ),
+    "TCL": (
+        "0000dd 000e1f 001c50 08c3b3 18acc2 2ce032 345180 382656 3c591e 408bf6 4887b8 4a688d "
+        "4c14a3 4c4929 5c36b8 5cad76 6c5ab5 800ea9 8c0f7e 987a9b c07982 c87ea1 cc312a cca12b "
+        "d065b3 d40511 d814df "
+    ),
+    "创维": (
+        "00167a 001a9a 04ab08 04ce09 084f66 08ff24 0c2c7c 0ca94a 0cf07b 1055e4 109f47 14115d "
+        "141346 18aa1e 18ebd4 1c880c 20898a 208b37 249ac8 24e8e5 28c01b 2c1875 2ccce6 3007a3 "
+        "303180 3050fd 309176 30f947 348511 34aa31 34d856 38faca 3c55db 3ca00e 40679b 4485da "
+        "48555e 4cea27 509fb9 54c27d 5cc6d0 60b705 64b2e4 681aa4 6c1041 6c2cdc 6cc242 703a8c "
+        "708540 74ff4c 78530d 785f36 7c4e09 80ee25 8487ff 88cc45 90b67a 947fd8 989449 9c1fe6 "
+        "9cf8b8 a04c0c a089e4 ac8866 acfbc2 b09738 b88eb0 bc9d4e c068cc c08f20 c8138b c88f26 "
+        "d013c1 d0458d d0b1ca d44d9f e028b1 e4fd9d e822b8 e8a888 f09008 f40a2e f44c70 f4d454 "
+        "f847e3 f8b8b4 fc386a fc7a58 "
+    ),
+    "VMware": (
+        "000569 000c29 001c14 005056 "
+    ),
+    "卓翼": (
+        "10e840 4c8125 70b035 80c548 901dff b0d59d c8d5fe "
+    ),
+    "乐视": (
+        "847303 "
+    ),
+    "百度": (
+        "10a4b9 48f3f3 882d53 b85cee cce0da d46075 "
+    ),
+    "萤石": (
+        "0853b1 0ca64c 20bbbc 34c6dd 38f25d 54d60d 588fcf 64244d 64f2fb 78a6a0 78c1ae 94ec13 "
+        "ac1c26 ec97e0 f47018 fc2422 "
+    ),
+    "极米": (
+        "800b51 "
+    ),
+    "绿联": (
+        "6c1ff7 ec1ac3 "
+    ),
+    "涂鸦": (
+        "00337a 105a17 10d561 1869d8 18de50 1c90ff 20f1b2 2c1dbb 2cb471 30487d 381f8d 382ce5 "
+        "38a5c9 3c0b59 4ca919 508a06 508bb9 68572d 708976 7cf666 80647c 84e342 a09208 a88055 "
+        "a8ab18 a8ddbc acf878 b8060d bc351e c0f853 c482e1 cc8cbf d032e7 d082e8 d082eb d4a651 "
+        "d81f12 d8c80c d8d668 d8fc92 e4aee4 f8172d fc3cd7 fc671f "
+    ),
+    "绿米": (
+        "18c23c 54ef44 "
+    ),
+    "石头": (
+        "249e7d b04a39 c8c992 "
+    ),
+    "追觅": (
+        "00aef7 70c932 "
+    ),
+    "小蚁": (
+        "5870c6 "
+    ),
+    "360": (
+        "64e172 d0fa1d dc84e9 "
+    ),
+    "小度": (
+        "1c3b01 d484d0 f421ae "
+    ),
+    "天猫": (
+        "109e3a 18146c 18bc5a 242cfe 28fa7a 38d2ca 3c5d29 486e70 503deb 64f0ad 78da07 7c35f8 "
+        "8444af b4a678 b89165 d44bb6 d82fe6 f8a763 fc4265 "
+    ),
+    "大疆": (
+        "04a85a 0c9ae6 201f55 249123 3491f0 34d262 481cb9 4c43f6 58b858 60601f 882985 8c5823 "
+        "9c5a8a ac611e c8a162 e47a2c ec72f7 f84068 "
+    ),
+    "华勤": (
+        "0455b2 4491db 58d533 6016f3 648fdb 74d713 902181 b0a3f2 c4600a d86c02 f8ba98 "
+    ),
+    "闻泰": (
+        "001ead 14169e 2c5731 541473 84d608 9c8566 a444d1 a4d795 b02a1f c45781 ec354d "
+    ),
+    "龙旗": (
+        "0023b1 0c2576 30d959 542f04 8c7716 b8de5e fc3d93 "
+    ),
+    "天珑": (
+        "00738d 0cec84 18d61c 2c002a 44d3ad 68ee88 7c6cf0 806ab0 a04c5b a0f895 ac2477 b0a2e7 "
+        "b43939 b4c0f5 bc4101 bc4434 bcd1d3 c0c976 d0b33f d83c69 e06c4e "
+    ),
+    "烽火": (
+        "000ac2 002fd9 006762 00be9e 0422e7 04a2f3 04c1b9 04ecbb 0830ce 0846c7 087458 0c2a86 "
+        "0c35fe 0c6abc 0c7474 0c8447 10071d 104c43 105887 1077b0 1088ce 10dc4a 14172a 142233 "
+        "142d79 14e9b2 14f893 185282 18a3e8 18d225 1c398a 1c60d2 1cd1ba 1cde57 2025d2 205d0d "
+        "20896f 24b7da 24cacb 24e3a4 24e4c8 28172e 28563a 286dda 28bf89 28f7d6 3085eb 3086f1 "
+        "30a176 341a35 342da3 344b3d 34bf90 38144e 383d5b 38637f 387a3c 38a89b 3c1060 3cfb5c "
+        "444b7e 48555f 485aea 48a0f8 48f97c 50c6ad 540a77 543e64 54df24 54e005 58239b 583bd9 "
+        "58aef1 58c57e 5c7df3 5ca4a4 5ce3b6 60b617 6412aa 649cf3 64b2b4 68403c 685811 6878a8 "
+        "689a21 68b76b 68dece 68e5d9 68e905 68feda 6c09bf 6c3845 6c48a6 6c9e7c 6ca4d1 6ca858 "
+        "6cd719 70b921 70d51e 7412bb 741e93 7430af 745d68 74c9a3 74cc39 74e19a 74ec42 78465f "
+        "7cc74a 7cc77e 7cf9a0 7cfcfd 803af4 809fab 80c7c5 8406fa 844dbe 848102 882067 88238c "
+        "88659f 88947e 88b2ab 8c5fad 8c73a0 903cda 903e7f 9055de 9070d3 90837e 9447ee 94aa0a "
+        "94d505 98edca 9c6865 9c88ad 9ca6d8 9cfea1 a013cb a0d83d a0e06d a41908 a844aa a8cee7 "
+        "a8e705 a8ea71 a8fece ac4e65 ac80ae acc25d acc4a9 accb36 b0104b b05c16 b0a7d2 b0e2e5 "
+        "b4608c b49f4d b8c716 b8dfd4 b8f774 bc0004 bc4632 bc8d2d bc9889 bcaa82 bcc00f c03656 "
+        "c096a4 c0e8ea c464b7 c4f0ec c84029 c8741b c8e07a c8f6c8 cc0677 cc500a cc77c9 ccb071 "
+        "d00492 d041c9 d05995 d069ff d07880 d092fa d40068 d45800 d467e7 d49f29 d4ad2d d4f786 "
+        "d4fc13 d89ed4 d8f507 dc47c8 e00ece e02ae6 e0604a e096e8 e0f678 e42f26 e8018d e85ad1 "
+        "e8910f e8b3ef e8c417 e8d099 ec8ac7 ece6a2 f0407b f08cfb f0abf3 f4573e f46fed f84d33 "
+        "f8716a f8afdb f8c96c f8e4a4 fc61e9 fca6cd fcf647 "
+    ),
+    "九联": (
+        "089c74 184f43 208d04 20b404 20b83d 3c49ff 3c5765 4c7b35 4cd2fb 841a24 84be80 8c1ecf "
+        "a0fdd9 e8122d f02178 fca23a "
+    ),
+    "天邑": (
+        "0023c9 004ce5 00e5e4 0443fd 046b25 08010f 1012b4 1469a2 185207 187532 18aaca 1c0ed3 "
+        "1cff59 2406f2 241af7 241d48 248be0 28937d 2c4b14 2c6373 305a99 30bdfe 348d52 3868be "
+        "389201 4070a5 40f420 4456e2 44ba46 44d506 485ded 48a73c 5408d3 54e061 58d237 5c4a1f "
+        "5ca176 5cfc6e 643ab1 645234 645d92 64a40e 64c01a 681a7c 681ea3 68262a 68520e 70378e "
+        "74694a 7847e3 787104 78b84b 7ccc1f 7cdac3 8048a5 84b630 8800c6 88010c 8c8172 8cbe6f "
+        "9052bf 908674 981e89 988cb3 9c32a9 9c6121 9c9c40 a42a71 a4a528 ac017a ac50ee ace77b "
+        "b03f70 b0aad2 b0f3d3 b4cfe0 b8224f b8a792 b8dde8 bc5da3 c01b23 c09120 c0cc42 c4a151 "
+        "c814b4 c86c20 cc2614 cc6d55 cca260 d05bcb d44165 d4eede d8ee42 e04fbd e0c63c e0f318 "
+        "e82fc6 e86e3e ecf8eb f0016e f092b4 f4323d f86691 f8cdc8 f8e35f fc372b fc9189 "
+    ),
+    "长虹": (
+        "001449 006cfd 00e400 1899f5 24d904 6488ff 783351 842c80 982f3c a0c016 acace2 b46077 "
+        "b49e80 c0132b d84710 e8c6e6 "
+    ),
+    "康佳": (
+        "001a34 88795b 8cc5e1 f845ad "
+    ),
+    "海尔": (
+        "0007a8 00258d 04e229 04fa83 145790 18a7f1 24e8ce 2c37c5 3429ef 3c1640 4448ff 540853 "
+        "5c241f 60b02b 68e478 94224c a08222 ac8226 acb722 b0a37e bc2b6b bc8ae8 c8d779 d058c0 "
+        "d8e23f dc330d dc330e e8eafa f40855 f8828a "
+    ),
+    "美的": (
+        "04d6f4 102c8d 1841c3 242730 2459e5 2ce64d 305223 30b237 345bbb 382187 382fb0 38b9b2 "
+        "3c2093 4435d3 502dbb 505e3a 54926a 54b874 607ad8 6ccb7f 7086ce 803e4f 8076c2 847c9b "
+        "88f2bd 8c3f44 94368b 9cc12d a0681c a09921 a42a26 a4c892 a8407d ac72dd ac93c4 b07839 "
+        "b096ea b490e5 b80bda b88c29 bc0435 bc89f8 c084ff c08840 c43960 d450ee d48457 d8341c "
+        "d8d261 e82281 e8f094 f0c9d1 f46639 f800c6 f82a53 f8d554 fcdf00 "
+    ),
+    "格力": (
+        "0447ca 502cc6 580d0d 7cb8e6 9424b8 c03937 "
+    ),
+    "松下": (
+        "000f12 001267 001987 001bd3 0020d9 005040 0080f0 00c08f 00d060 0404b8 04209a 080023 "
+        "0c659a 200e0f 20c6eb 20e59b 247823 24a87d 304c7e 34317f 3432e6 34f6d2 3c6fea 4c218c "
+        "4c364e 545b86 54cd10 705812 74a57e 74d7ca 80c755 8cc121 949d57 9c611d a81374 b0d888 "
+        "b46c47 b8208e bc3e0b bc69cb bcc342 cc5763 cc7ee7 d8aff1 d8b12a e0ee1b ec65cc fa9305 "
+    ),
+    "飞利浦": (
+        "00026c 00054e 0008c6 00095c 0009fb 001788 001ecf 00251b 005009 009020 00903e 00d0de "
+        "08006f 1c5a6b 24c42f 24e5aa 7c94b2 e8c1d7 ea9fb1 ecb5fa "
+    ),
+    "金立": (
+        "045604 3478d7 48a380 b898f7 b8b42e dcde4f "
+    ),
+    "美图": (
+        "c09a71 "
+    ),
+    "锤子": (
+        "34d712 b40b44 "
+    ),
+}
+
+
+# 运行时展开成 {6 位十六进制前缀: 品牌}
+_OUI_BRAND = {}
+for _b, _chunks in _OUI_GROUPS.items():
+    for _p in _chunks.split():
+        _OUI_BRAND[_p] = _b
+
+
+# 品牌英文名（英文界面下显示 "Xiaomi device" 等）
+_BRAND_EN = {
+    "一加": "OnePlus", "realme": "realme", "OPPO": "OPPO", "vivo": "vivo",
+    "荣耀": "HONOR", "华为": "HUAWEI", "小米": "Xiaomi", "魅族": "MEIZU",
+    "努比亚": "nubia", "中兴": "ZTE", "摩托罗拉": "Motorola", "联想": "Lenovo",
+    "三星": "Samsung", "Apple": "Apple", "Google": "Google", "索尼": "Sony",
+    "诺基亚": "Nokia", "HTC": "HTC", "华硕": "ASUS", "戴尔": "Dell",
+    "惠普": "HP", "微软": "Microsoft", "树莓派": "Raspberry Pi", "TP-Link": "TP-Link",
+    "水星": "Mercury", "腾达": "Tenda", "H3C": "H3C", "锐捷": "Ruijie",
+    "Ubiquiti": "Ubiquiti", "网件": "NETGEAR", "D-Link": "D-Link", "思科": "Cisco",
+    "海康威视": "Hikvision", "大华": "Dahua", "海信": "Hisense", "TCL": "TCL",
+    "创维": "Skyworth", "VMware": "VMware",
+    "卓翼": "Zowee", "乐视": "LeTV", "百度": "Baidu", "萤石": "EZVIZ",
+    "极米": "XGIMI", "绿联": "UGREEN", "涂鸦": "Tuya", "绿米": "Aqara",
+    "石头": "Roborock", "追觅": "Dreame", "小蚁": "Xiaoyi", "360": "360",
+    "小度": "Xiaodu", "天猫": "Tmall", "大疆": "DJI", "华勤": "Huaqin",
+    "闻泰": "Wingtech", "龙旗": "Longcheer", "天珑": "Tinno", "烽火": "FiberHome",
+    "九联": "Unionman", "天邑": "Tianyi", "长虹": "Changhong", "康佳": "Konka",
+    "海尔": "Haier", "美的": "Midea", "格力": "Gree", "松下": "Panasonic",
+    "飞利浦": "Philips", "金立": "Gionee", "美图": "Meitu", "锤子": "Smartisan",
+}
+_KIND_LABELS = {
+    "android": ("Android 手机", "Android phone"),
+    "iphone": ("iPhone", "iPhone"),
+    "pc": ("电脑", "Computer"),
+}
+
+
+def _brand_label(brand):
+    """品牌 -> 展示称呼（小米 -> 小米设备 / Xiaomi device）"""
+    b = str(brand or "").strip()
+    if not b:
+        return ""
+    if LANG[0] == "en":
+        return "%s device" % _BRAND_EN.get(b, b)
+    return b + "设备"
+
+
+def _kind_label(kind):
+    z = _KIND_LABELS.get(str(kind or "").strip())
+    if not z:
+        return ""
+    return z[1] if LANG[0] == "en" else z[0]
+
+
+def _oui_brand(mac):
+    """由 MAC 前缀查整机品牌；手机「随机 MAC」（本地管理位）前缀无意义，返回空"""
+    parts = str(mac or "").lower().replace("-", ":").split(":")
+    if len(parts) < 3:
+        return ""
+    try:
+        first = int(parts[0], 16)
+    except ValueError:
+        return ""
+    if first & 0x02:
+        return ""
+    return _OUI_BRAND.get("".join(parts[:3]), "")
+
+
+def share_device_label(name="", brand="", kind="", ip=""):
+    """设备展示名：真名 > 品牌设备（小米设备）> 类型（电脑）> 设备 N"""
+    name = str(name or "").strip()
+    if name:
+        return name
+    bl = _brand_label(brand)
+    if bl:
+        return bl
+    kl = _kind_label(kind)
+    if kl:
+        return kl
+    ip = str(ip or "").strip()
+    if ip:
+        return ("Device " if LANG[0] == "en" else "设备 ") + ip.rsplit(".", 1)[-1]
+    return "Specified device" if LANG[0] == "en" else "指定设备"
+
+
+def _mac_random(mac):
+    """是不是手机「随机 MAC」（本地管理位为 1，前缀查不到厂商）"""
+    first = str(mac or "").strip().replace("-", ":").split(":")[0]
+    try:
+        return bool(int(first, 16) & 0x02)
+    except ValueError:
+        return False
+
+
+def share_scan_label(dev):
+    """扫描下拉列表的一行：「展示名 · IP  [品牌 · 类型 / 随机 MAC]」"""
+    dev = dev or {}
+    ip = str(dev.get("ip") or "")
+    name = str(dev.get("name") or "").strip()
+    brand = str(dev.get("brand") or "").strip()
+    kind = str(dev.get("kind") or "").strip()
+    mac = str(dev.get("mac") or "").strip()
+    label = share_device_label(name, brand, kind, ip)
+    tags = []
+    if brand and name:
+        b_show = _BRAND_EN.get(brand, brand) if LANG[0] == "en" else brand
+        if b_show.lower() not in label.lower():
+            tags.append(b_show)
+    kl = _kind_label(kind)
+    if kl and kl.lower() not in label.lower():
+        tags.append(kl)
+    if not name and mac and _mac_random(mac):
+        # 没名字也没品牌，且 MAC 是随机的（手机/平板常见）：直接标出来，省得以为是程序没识别
+        tags.append("random MAC" if LANG[0] == "en" else "随机 MAC")
+    tail = ("  [" + " · ".join(tags) + "]") if tags else ""
+    return "%s · %s%s" % (label, ip, tail)
+
+
+def _tidy_device_name(name, ip=""):
+    """清洗主机名 / 标题：丢掉 IP、bogon 之类占位符，去掉 .local 等后缀"""
+    s = str(name or "").strip().strip("\"'")
+    if not s or _valid_ipv4(s):
+        return ""
+    s = s.rstrip(".")
+    low = s.lower()
+    if low in ("bogon", "localhost", "localdomain", "local", "unknown", "null", "none",
+               "android", "workgroup"):
+        return ""
+    if low.startswith("bogon.") or (ip and low == str(ip).lower()):
+        return ""
+    if low.endswith(".local"):
+        s = s[:-6]
+    return s.strip()[:40]
+
+
+def _dns_skip_name(data, off):
+    """跳过 DNS 报文里的域名（含压缩指针），返回下一字段偏移"""
+    for _ in range(32):
+        if off >= len(data):
+            return len(data)
+        ln = data[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xC0) == 0xC0:
+            return off + 2
+        off += 1 + ln
+    return len(data)
+
+
+def _dns_read_name(data, off):
+    """读 DNS 域名（支持压缩指针），返回 (name, next_off)"""
+    labels = []
+    end = None
+    for _ in range(32):
+        if off >= len(data):
+            break
+        ln = data[off]
+        if ln == 0:
+            if end is None:
+                end = off + 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            if off + 1 >= len(data):
+                if end is None:
+                    end = off + 2
+                break
+            if end is None:
+                end = off + 2
+            off = ((ln & 0x3F) << 8) | data[off + 1]
+            continue
+        labels.append(data[off + 1:off + 1 + ln].decode("latin1", "ignore"))
+        off += 1 + ln
+    return ".".join(labels), (end if end is not None else off)
+
+
+def _parse_mdns_ptr(data, ip=""):
+    """从一条 mDNS 响应报文里取第一个 PTR 名字（解析失败返回空串）"""
+    try:
+        if len(data) < 12:
+            return ""
+        _tid, _fl, qd, an, ns, ar = struct.unpack("!HHHHHH", data[:12])
+        off = 12
+        for _ in range(qd):
+            _n, off = _dns_read_name(data, off)
+            off += 4
+        for _ in range(an + ns + ar):
+            _n, off = _dns_read_name(data, off)
+            if off + 10 > len(data):
+                break
+            typ, _cls, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+            off += 10
+            if typ == 12 and rdlen > 0:
+                target, _ = _dns_read_name(data, off)
+                nm = _tidy_device_name(target, ip)
+                if nm and "in-addr.arpa" not in nm.lower():
+                    return nm
+            off += rdlen
+    except Exception:
+        return ""
+    return ""
+
+
+def _mdns_reverse_name(ip, timeout=0.6):
+    """mDNS 反向 PTR 查询：部分设备（智能家居、iPhone 等）会回答「xxx.local」"""
+    if not _valid_ipv4(ip):
+        return ""
+    qname = ".".join(reversed(str(ip).split("."))) + ".in-addr.arpa"
+    enc = b"".join(bytes([len(x)]) + x.encode("ascii", "ignore")
+                   for x in qname.split(".")) + b"\x00"
+    pkt = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + enc + struct.pack("!HH", 12, 0x8001)
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
+        sock.sendto(pkt, ("224.0.0.251", 5353))
+        deadline = time.time() + float(timeout)
+        while time.time() < deadline:
+            try:
+                data, _addr = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            nm = _parse_mdns_ptr(data, ip)
+            if nm:
+                return nm
+    except Exception:
+        return ""
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_nbstat_names(data):
+    """解析 NetBIOS 节点状态响应，返回其中的唯一名列表（去重）"""
+    names = []
+    try:
+        if len(data) < 12:
+            return names
+        _tid, _fl, qd, an, ns, ar = struct.unpack("!HHHHHH", data[:12])
+        off = 12
+        for _ in range(qd):
+            off = _dns_skip_name(data, off) + 4
+        for _ in range(an + ns + ar):
+            off = _dns_skip_name(data, off)
+            if off + 10 > len(data):
+                break
+            typ, _cls, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+            off += 10
+            rd = data[off:off + rdlen]
+            off += rdlen
+            if typ != 0x0021 or len(rd) < 1:
+                continue
+            total = min(int(rd[0]), (len(rd) - 1) // 18)
+            for i in range(total):
+                ent = rd[1 + i * 18:1 + (i + 1) * 18]
+                nm = ent[:15].split(b"\x00", 1)[0].decode("latin1", "ignore").strip()
+                suffix = ent[15]
+                flags = struct.unpack("!H", ent[16:18])[0]
+                if suffix == 0x00 and not (flags & 0x8000) and nm and nm not in names:
+                    names.append(nm)
+    except Exception:
+        return names
+    return names
+
+
+def _netbios_name(ip, timeout=0.6):
+    """NetBIOS 节点状态查询（UDP 137）：拿 Windows / NAS 的计算机名"""
+    if not _valid_ipv4(ip):
+        return ""
+    tid = ((int(time.time() * 1000) ^ os.getpid()) & 0x7FFF) or 1
+    pkt = (struct.pack("!HHHHHH", tid, 0, 1, 0, 0, 0)
+           + b"\x20" + b"CK" + b"AA" * 15 + b"\x00"
+           + struct.pack("!HH", 0x0021, 0x0001))
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(pkt, (ip, 137))
+        data, _addr = sock.recvfrom(2048)
+    except Exception:
+        return ""
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+    for nm in _parse_nbstat_names(data):
+        clean = _tidy_device_name(nm, ip)
+        if clean:
+            return clean
+    return ""
+
+
+_HTTP_TITLE_BAD = (
+    "403 forbidden", "404 not found", "400 bad request", "401 unauthorized",
+    "500 internal server error", "502 bad gateway", "503 service unavailable",
+    "welcome to nginx", "it works", "index of /", "login", "sign in", "登录",
+    "后台管理", "管理登录", "路由器",
+)
+
+
+def _http_probe_title(ip, ports=None, timeout=0.9):
+    """抓设备 80/8080 管理页的 <title>（如「海纳思系统」），只读 GET /"""
+    ports = list(ports or ())
+    port = next((p for p in (80, 8080, 8000) if p in ports), 0)
+    if not port:
+        return ""
+    sock = None
+    buf = b""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+        sock.settimeout(timeout)
+        req = ("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
+               "Accept: text/html\r\nConnection: close\r\n\r\n" % ip)
+        sock.sendall(req.encode("ascii"))
+        deadline = time.time() + max(timeout, 0.5)
+        while len(buf) < 16384 and time.time() < deadline:
+            try:
+                part = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not part:
+                break
+            buf += part
+            if b"</title>" in buf.lower():
+                break
+    except Exception:
+        return ""
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+    if not buf:
+        return ""
+    text = buf.decode("utf-8", "replace")
+    if "\ufffd" in text[:4000]:
+        text = buf.decode("gb18030", "replace")
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
+    if not m:
+        return ""
+    title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+    for suf in (" - 登录", "- 登录", " - Login", "- Login", " | 登录", " 登录",
+                " - Sign in", " - 管理员登录", " - 管理后台"):
+        if title.endswith(suf):
+            title = title[:-len(suf)].strip()
+    low = title.lower()
+    if not title or len(title) > 40:
+        return ""
+    if re.match(r"^(400|401|403|404|500|502|503)\b", low):
+        return ""
+    for bad in _HTTP_TITLE_BAD:
+        if low == bad:
+            return ""
+    return _tidy_device_name(title, ip)
+
+
+def _adb_device_name(ip, ports=None, timeout=12):
+    """5555 端口开着的 Android 设备：用 adb 读「设置里的设备名」/ 厂商型号"""
+    if 5555 not in list(ports or ()):
+        return ""
+    if not adb_path():
+        return ""
+    addr = "%s:5555" % ip
+    try:
+        states = adb_connected_devices()
+    except Exception:
+        states = {}
+    state = states.get(addr)
+    if state is None:
+        _code, out = _adb_run(["connect", addr], timeout=3)
+        if re.search(r"(?i)(failed to connect|cannot connect|unable to connect)", out):
+            return ""
+        if not re.search(r"(?i)connected to", out):
+            return ""
+        try:
+            states = adb_connected_devices()
+        except Exception:
+            states = {}
+        state = states.get(addr)
+    if state != "device":
+        return ""
+    vals = {}
+    for key, args in (("devname", ["shell", "settings", "get", "global", "device_name"]),
+                      ("market", ["shell", "getprop", "ro.product.marketname"]),
+                      ("model", ["shell", "getprop", "ro.product.model"]),
+                      ("brand", ["shell", "getprop", "ro.product.brand"]),
+                      ("maker", ["shell", "getprop", "ro.product.manufacturer"])):
+        code, out = _adb_run(["-s", addr] + args, timeout=3)
+        if code != 0 or not out:
+            continue
+        line = out.splitlines()[0].strip().strip("\"'")
+        if line and line.lower() not in ("null", "unknown") and len(line) <= 40:
+            vals[key] = line
+    name = vals.get("devname") or vals.get("market") or ""
+    if not name:
+        brand = vals.get("brand") or vals.get("maker") or ""
+        model = vals.get("model") or ""
+        if brand and model and not model.lower().startswith(brand.lower()):
+            name = "%s %s" % (brand, model)
+        else:
+            name = model or brand
+    return _tidy_device_name(name, ip)
+
+
+def _ua_name_specific(name):
+    """UA 里识别出的名字够不够具体（"Windows 电脑"、"Android 10" 这类太泛）"""
+    name = str(name or "").strip()
+    if not name:
+        return False
+    if name in ("Windows 电脑", "Mac", "Linux 电脑", "iPhone", "iPad", "鸿蒙设备",
+                "HarmonyOS device", "安卓手机", "Android phone"):
+        return False
+    if re.fullmatch(r"Android\s+[0-9.]+", name):
+        return False
+    return True
+
+
+def identify_lan_device(ip, mac="", ports=None, kind="", ua_name=None):
+    """综合多种来源识别设备名，返回 {"name", "brand", "src"}（src 为名字来源）"""
+    ports = list(ports or ())
+    if ua_name is None:
+        try:
+            ua_name = share_seen().get(ip, "")
+            if not ua_name and mac:
+                sm = share_cfg().get("seen_mac")
+                if isinstance(sm, dict):
+                    ua_name = sm.get(str(mac).strip().lower(), "")
+        except Exception:
+            ua_name = ""
+    ua_name = str(ua_name or "").strip()[:40]
+    name, src = "", ""
+    if 5555 in ports:
+        nm = _adb_device_name(ip, ports)
+        if nm:
+            name, src = nm, "adb"
+    if not name:
+        h = _resolve_net_name(ip)
+        if h:
+            name, src = h, "dns"
+    if not name and _ua_name_specific(ua_name):
+        name, src = ua_name, "ua"
+    if not name:
+        h = _http_probe_title(ip, ports)
+        if h:
+            name, src = h, "http"
+    if not name:
+        h = _mdns_reverse_name(ip)
+        if h:
+            name, src = h, "mdns"
+    if not name and (kind == "pc" or 445 in ports or 139 in ports):
+        h = _netbios_name(ip)
+        if h:
+            name, src = h, "netbios"
+    if not name and ua_name:
+        name, src = ua_name, "ua"
+    return {"name": name[:40], "brand": _oui_brand(mac), "src": src}
+
+
+# ---------- 局域网设备发现（扫描在线设备：IP / 主机名 / MAC / 类型） ----------
+def _parse_arp_table(text):
+    """从 arp -a / ip neigh 输出里提取 {ip: mac}（两种格式的 IP 与 MAC 之间都可能是别的字段）"""
+    out = {}
+    for line in str(text or "").splitlines():
+        m_ip = re.search(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])", line)
+        m_mac = re.search(r"(?<![0-9a-fA-F])([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})(?![0-9a-fA-F])",
+                          line)
+        if not m_ip or not m_mac:
+            continue
+        ip = m_ip.group(1)
+        mac = m_mac.group(1).replace("-", ":").lower()
+        if mac in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"):
+            continue
+        if _valid_ipv4(ip) and not ip.startswith(("224.", "239.", "255.")):
+            out[ip] = mac
+    return out
+
+
+def _arp_table():
+    try:
+        if IS_WIN:
+            r = subprocess.run(["arp", "-a"], capture_output=True, timeout=5,
+                               creationflags=CREATE_NO_WINDOW)
+            text = (r.stdout or b"").decode("gbk", "ignore")
+        else:
+            r = subprocess.run(["ip", "neigh"], capture_output=True, timeout=5)
+            text = (r.stdout or b"").decode("utf-8", "ignore")
+        return _parse_arp_table(text)
+    except Exception:
+        return {}
+
+
+def _ping_host(ip, timeout_ms=350):
+    try:
+        if IS_WIN:
+            cmd = ["ping", "-n", "1", "-w", str(int(timeout_ms)), ip]
+        else:
+            cmd = ["ping", "-c", "1", "-W", "1", ip]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW if IS_WIN else 0, timeout=2.5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _tcp_probe(ip, ports=(5555, 62078, 80, 443, 445), timeout=0.2):
+    opened = []
+    for port in ports:
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            if s.connect_ex((ip, int(port))) == 0:
+                opened.append(int(port))
+        except Exception:
+            pass
+        finally:
+            try:
+                if s is not None:
+                    s.close()
+            except Exception:
+                pass
+    return opened
+
+
+def _resolve_net_name(ip, timeout=1.0):
+    """反查主机名（限时，拿不到就返回空串，不拖慢扫描）"""
+    box = []
+
+    def work():
+        try:
+            h = socket.gethostbyaddr(ip)[0]
+            h = _tidy_device_name(h, ip)
+            low = h.lower()
+            if (h and low not in ("bogon", "localhost", "localdomain", "local")
+                    and not low.startswith("bogon.") and not _valid_ipv4(h)
+                    and low != str(ip).lower()):
+                box.append(h)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box[0] if box else ""
+
+
+def _lan_scan_targets():
+    """本机所在 /24 网段里除本机外的地址"""
+    ips = lan_ipv4s()
+    if not ips:
+        return []
+    base = ".".join(ips[0].split(".")[:3])
+    me = set(ips)
+    return ["%s.%d" % (base, n) for n in range(1, 255)
+            if ("%s.%d" % (base, n)) not in me]
+
+
+def discover_lan_devices(progress=None, timeout_ms=350):
+    """扫描局域网里的在线设备，返回按 IP 排序的列表：
+    [{"ip", "name", "brand", "mac", "kind", "ports", "src"}]，kind 取 android / iphone / pc / ""；
+    name 来自 ADB / 反向 DNS / 访问过的 UA / mDNS / HTTP 标题 / NetBIOS 等，brand 来自 MAC 厂商前缀"""
+    targets = _lan_scan_targets()
+    if not targets:
+        return []
+    target_set = set(targets)
+    online = set()
+    total = len(targets)
+    done = [0]
+    lock = threading.Lock()
+
+    def ping_one(ip):
+        ok = _ping_host(ip, timeout_ms)
+        with lock:
+            done[0] += 1
+            if progress and (done[0] % 24 == 0 or done[0] == total):
+                try:
+                    progress(done[0], total)
+                except Exception:
+                    pass
+        return ok
+
+    try:
+        with ThreadPoolExecutor(max_workers=64) as ex:
+            for ip, ok in zip(targets, ex.map(ping_one, targets)):
+                if ok:
+                    online.add(ip)
+    except Exception:
+        pass
+    # ping 会触发 ARP 请求：能回应 ARP 但禁 ping 的设备也会出现在 arp 表里
+    arp = _arp_table()
+    for ip in arp:
+        if ip in target_set:
+            online.add(ip)
+    if not online:
+        return []
+
+    try:
+        seen = share_seen()
+        sm = share_cfg().get("seen_mac")
+        seen_mac = sm if isinstance(sm, dict) else {}
+    except Exception:
+        seen, seen_mac = {}, {}
+
+    def detail(ip):
+        mac = arp.get(ip, "")
+        ports = _tcp_probe(ip)
+        kind = ""
+        if 5555 in ports:
+            kind = "android"
+        elif 62078 in ports:
+            kind = "iphone"
+        elif any(p in ports for p in (445, 139)):
+            kind = "pc"
+        ua_name = seen.get(ip, "") or (seen_mac.get(str(mac).lower(), "") if mac else "")
+        ident = identify_lan_device(ip, mac, ports, kind, ua_name=ua_name)
+        return {"ip": ip, "name": ident["name"], "brand": ident["brand"],
+                "mac": mac, "kind": kind, "ports": ports,
+                "src": ident["src"]}
+
+    items = sorted(online, key=lambda s: tuple(int(x) for x in s.split(".")))
+    try:
+        with ThreadPoolExecutor(max_workers=min(16, len(items))) as ex:
+            return list(ex.map(detail, items))
+    except Exception:
+        return [detail(ip) for ip in items]
+
+
+# ---------- ADB：把 APK 直接推送到锁定的 Android 设备安装 ----------
+def adb_path():
+    """定位 adb 可执行文件（PATH / ANDROID_HOME / Android Studio 默认 SDK 目录）"""
+    exe = "adb.exe" if IS_WIN else "adb"
+    cands = [shutil.which("adb"), shutil.which("adb.exe")]
+    for env in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        base = os.environ.get(env)
+        if base:
+            cands.append(str(Path(base) / "platform-tools" / exe))
+    la = os.environ.get("LOCALAPPDATA")
+    if la:
+        cands.append(str(Path(la) / "Android" / "Sdk" / "platform-tools" / exe))
+    for c in cands:
+        try:
+            if c and Path(c).exists():
+                return str(c)
+        except Exception:
+            pass
+    return ""
+
+
+def _adb_run(args, timeout=30):
+    exe = adb_path()
+    if not exe:
+        return -1, "未找到 adb（请安装 Android platform-tools 并加入 PATH）"
+    try:
+        r = subprocess.run([exe] + [str(a) for a in args], capture_output=True,
+                           timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
+        raw = (r.stdout or b"") + b"\n" + (r.stderr or b"")
+        out = raw.decode("utf-8", "replace")
+        out = "\n".join(ln.strip() for ln in out.splitlines() if ln.strip())
+        return r.returncode, out
+    except subprocess.TimeoutExpired:
+        return -2, "adb 执行超时（%ss）" % timeout
+    except Exception as e:
+        return -3, str(e)
+
+
+def adb_connected_devices():
+    """返回 {"ip:端口" 或 mDNS 实例名: 状态}（device / offline / unauthorized / authorizing）"""
+    code, out = _adb_run(["devices"], timeout=8)
+    res = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ("device", "offline", "unauthorized", "authorizing"):
+            if ":" in parts[0] or parts[0].lower().endswith("._adb-tls-connect._tcp"):
+                res[parts[0]] = parts[1]
+    return res
+
+
+# Android 11+ 无线调试的服务类型（端口每次开关都会变，靠 mDNS 广播自动找）
+_ADB_MDNS_TYPES = (
+    ("connect", "_adb-tls-connect._tcp.local"),
+    ("connect", "_adb._tcp.local"),            # Android 10 及更早的 ADB over network
+    ("pair", "_adb-tls-pairing._tcp.local"),   # 「使用配对码配对设备」弹窗打开时广播
+)
+
+
+def _parse_mdns_records(data):
+    """解析一条 mDNS 报文里的全部资源记录 → [{"name","type","target","port","ip","text"}]"""
+    out = []
+    try:
+        if len(data) < 12:
+            return out
+        _tid, _fl, qd, an, ns, ar = struct.unpack("!HHHHHH", data[:12])
+        off = 12
+        for _ in range(qd):
+            _n, off = _dns_read_name(data, off)
+            off += 4
+        for _ in range(an + ns + ar):
+            name, off = _dns_read_name(data, off)
+            if off + 10 > len(data):
+                break
+            typ, _cls, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+            off += 10
+            if off + rdlen > len(data):
+                break
+            rec = {"name": name, "type": typ, "target": "", "port": 0, "ip": "", "text": ""}
+            if typ == 12:                       # PTR：服务类型 → 实例名
+                rec["target"], _ = _dns_read_name(data, off)
+            elif typ == 33 and rdlen >= 6:      # SRV：实例名 → 主机 + 端口
+                rec["port"] = struct.unpack("!H", data[off + 4:off + 6])[0]
+                rec["target"], _ = _dns_read_name(data, off + 6)
+            elif typ == 1 and rdlen == 4:       # A：主机 → IPv4
+                rec["ip"] = socket.inet_ntoa(data[off:off + 4])
+            elif typ == 16:                     # TXT
+                rec["text"] = data[off:off + rdlen].decode("utf-8", "replace")
+            out.append(rec)
+            off += rdlen
+    except Exception:
+        return out
+    return out
+
+
+def _collect_adb_services(records):
+    """records: [(报文, 发送方 IP)] → {"connect": {ip: 端口}, "pair": {ip: 端口}, "names": {ip: 实例名}}"""
+    res = {"connect": {}, "pair": {}, "names": {}}
+    svc_map = {name.lower(): kind for kind, name in _ADB_MDNS_TYPES}
+    srv, arec, ptrs = {}, {}, []
+    for data, sender in records:
+        for rec in _parse_mdns_records(data):
+            typ = rec["type"]
+            if typ == 12:
+                kind = svc_map.get(rec["name"].lower().rstrip("."))
+                if kind and rec["target"]:
+                    ptrs.append((kind, rec["target"], sender))
+            elif typ == 33 and rec["port"]:
+                srv[rec["name"].lower().rstrip(".")] = (
+                    rec["target"].lower().rstrip("."), rec["port"], sender)
+            elif typ == 1 and rec["ip"]:
+                arec[rec["name"].lower().rstrip(".")] = rec["ip"]
+    for kind, inst, sender in ptrs:
+        key = inst.lower().rstrip(".")
+        if key not in srv:
+            continue
+        target, port, sip = srv[key]
+        ip = arec.get(target) or sip or sender
+        if not _valid_ipv4(ip) or ip.startswith(("127.", "0.")):
+            continue
+        res[kind].setdefault(ip, port)
+        if inst:
+            res["names"].setdefault(ip, inst.split("._")[0])
+    return res
+
+
+def _mdns_adb_services(timeout=1.5):
+    """mDNS 组播查询 Android 无线调试端口（配对 / 连接），返回同 _collect_adb_services"""
+    records = []
+    sock = None
+    try:
+        pkt = struct.pack("!HHHHHH", 0, 0, len(_ADB_MDNS_TYPES), 0, 0, 0)
+        for _kind, name in _ADB_MDNS_TYPES:
+            enc = b"".join(bytes([len(x)]) + x.encode("ascii", "ignore")
+                           for x in name.split(".")) + b"\x00"
+            pkt += enc + struct.pack("!HH", 12, 1)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        except Exception:
+            pass
+        for _ in range(2):
+            try:
+                sock.sendto(pkt, ("224.0.0.251", 5353))
+            except Exception:
+                pass
+        deadline = time.time() + max(0.2, float(timeout))
+        while time.time() < deadline:
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            records.append((data, addr[0]))
+    except Exception:
+        pass
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
+    return _collect_adb_services(records)
+
+
+def _adb_mdns_services(timeout=5):
+    """用 adb 自带的 mDNS 发现再查一遍（`adb mdns services`），解析结果同 _collect_adb_services"""
+    res = {"connect": {}, "pair": {}, "names": {}}
+    code, out = _adb_run(["mdns", "services"], timeout=timeout)
+    if code != 0 or not out:
+        return res
+    for line in out.splitlines():
+        low = line.lower()
+        if "_adb-tls-pairing._tcp" in low:
+            kind = "pair"
+        elif "_adb-tls-connect._tcp" in low or "_adb._tcp" in low:
+            kind = "connect"
+        else:
+            continue
+        m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})", line)
+        if not m or not _valid_ipv4(m.group(1)):
+            continue
+        ip, port = m.group(1), int(m.group(2))
+        if 0 < port <= 65535:
+            res[kind].setdefault(ip, port)
+            res["names"].setdefault(ip, line.split()[0])
+    return res
+
+
+def _adb_discover_ports(ip, timeout=1.5, use_adb=True):
+    """自动找手机当前的无线调试端口 → {"connect": [端口...], "pair": [端口...]}"""
+    ip = str(ip or "").strip()
+    out = {"connect": [], "pair": [], "names": []}
+    if not _valid_ipv4(ip):
+        return out
+    sources = [_mdns_adb_services(timeout=timeout)]
+    if use_adb and adb_path():
+        sources.append(_adb_mdns_services())
+    for src in sources:
+        for kind in ("connect", "pair"):
+            p = src.get(kind, {}).get(ip)
+            if p and p not in out[kind]:
+                out[kind].append(p)
+        nm = src.get("names", {}).get(ip)
+        if nm and nm not in out["names"]:
+            out["names"].append(nm)
+    return out
+
+
+def _adb_match_device(devs, ip, names=()):
+    """从 adb devices 结果里找属于这台设备的地址 → (addr, state)；优先已授权连接"""
+    ip = str(ip or "").strip()
+    names = [str(n) for n in (names or ()) if n]
+    for addr, st in devs.items():
+        if addr.startswith(ip + ":") and st == "device":
+            return addr, st
+    for addr, st in devs.items():
+        if st == "device" and any(addr.lower().startswith(n.lower() + ".")
+                                  for n in names):
+            return addr, st
+    for addr, st in devs.items():
+        if addr.startswith(ip + ":") or any(addr.lower().startswith(n.lower() + ".")
+                                            for n in names):
+            return addr, st
+    return "", ""
+
+
+def adb_connect_device(ip, port=5555, timeout=12):
+    """adb connect 到设备，返回 (是否成功, 输出说明)"""
+    ip = str(ip or "").strip()
+    try:
+        port = int(port)
+    except Exception:
+        port = 5555
+    addr = "%s:%d" % (ip, port)
+    code, out = _adb_run(["connect", addr], timeout=timeout)
+    low = out.lower()
+    ok = ("connected to" in low and "cannot" not in low and "failed" not in low
+          and "unable" not in low)
+    if ok:
+        d = share_device()
+        if str(d.get("ip") or "") == ip:
+            d["adb_port"] = port
+    return ok, out or ("连接 %s 失败" % addr)
+
+
+def adb_pair_device(ip, pair_port, pair_code, timeout=25):
+    """Android 11+ 无线调试配对：adb pair ip:配对端口 配对码"""
+    try:
+        pair_port = str(int(str(pair_port).strip()))
+    except Exception:
+        return False, "配对端口无效"
+    pair_code = str(pair_code or "").strip()
+    if not pair_code:
+        return False, "请填写 6 位配对码"
+    code, out = _adb_run(["pair", "%s:%s" % (str(ip).strip(), pair_port), pair_code],
+                         timeout=timeout)
+    ok = "successfully paired" in out.lower()
+    return ok, out or ("配对失败（返回码 %s）" % code)
+
+
+def adb_device_model(addr, timeout=8):
+    code, out = _adb_run(["-s", addr, "shell", "getprop", "ro.product.model"], timeout=timeout)
+    if code == 0 and out.strip():
+        return out.strip().splitlines()[0].strip()
+    return ""
+
+
+def _adb_candidate_ports(port=None):
+    """ADB 连接要尝试的端口：调用方指定的 + 上次成功的 + 默认 5555"""
+    ports = []
+    for cand in (port, share_device().get("adb_port"), 5555):
+        try:
+            p = int(cand or 0)
+        except Exception:
+            p = 0
+        if p and p not in ports:
+            ports.append(p)
+    return ports
+
+
+def _adb_ensure_device(ip, ports, timeout=12, auto=True):
+    """确保 ADB 已经连上指定设备：返回 (设备地址, 错误说明)。
+    auto=True 时先自动发现手机当前的无线调试端口（mDNS），不用手动填端口。"""
+    ip = str(ip or "").strip()
+    cand = []
+    for p in ports or ():
+        try:
+            p = int(p)
+        except Exception:
+            continue
+        if p and p not in cand:
+            cand.append(p)
+    # 已连着（按 IP 就能认出来）→ 直接返回，不浪费时间查 mDNS
+    devs = adb_connected_devices()
+    addr, st = _adb_match_device(devs, ip)
+    if addr and st == "device":
+        return addr, ""
+    if addr and st == "unauthorized":
+        return "", "设备未授权调试：请在手机上点「允许」后重试。"
+    disc = _adb_discover_ports(ip, use_adb=bool(adb_path())) if auto else {
+        "connect": [], "names": []}
+    for p in disc["connect"]:
+        if p not in cand:
+            cand.insert(0, p)
+    names = disc["names"]
+    if names:
+        addr, st = _adb_match_device(devs, ip, names)
+        if addr and st == "device":
+            return addr, ""
+    for p in cand:
+        addr = "%s:%d" % (ip, p)
+        ok, _out = adb_connect_device(ip, p, timeout=timeout)
+        if ok:
+            devs = adb_connected_devices()
+            m_addr, m_st = _adb_match_device(devs, ip, names)
+            if m_addr and m_st == "device":
+                if m_addr != addr and ":" not in m_addr:
+                    try:
+                        d = share_device()
+                        if str(d.get("ip") or "") == ip:
+                            d["adb_port"] = p
+                    except Exception:
+                        pass
+                return m_addr, ""
+            if (devs.get(addr) == "unauthorized") or (m_st == "unauthorized"):
+                return "", "设备未授权调试：请在手机上点「允许」后重试。"
+    return "", (
+        "无法通过 ADB 连接设备 %s。\n\n"
+        "· 手机需开启「开发者选项 → 无线调试」，并和电脑在同一个 Wi‑Fi；\n"
+        "· Android 11+ 首次使用要配对一次（6 位配对码，只需一次，之后自动连接）；\n"
+        "· 或者直接用手机浏览器打开分享地址，点 APK 右侧的「安装」按钮下载安装。" % ip)
+
+
+def adb_pair_auto(ip, pair_code, pair_port=None, timeout=25):
+    """自动配对：不用填配对端口，自动找手机「使用配对码配对设备」弹窗广播的端口。
+    返回 (是否成功, 说明)"""
+    pair_code = str(pair_code or "").strip()
+    if not pair_code:
+        return False, "请填写手机上显示的 6 位配对码"
+    ports = []
+    if pair_port:
+        ports.append(str(pair_port).strip())
+    else:
+        disc = _adb_discover_ports(ip, use_adb=bool(adb_path()))
+        ports = [str(p) for p in disc.get("pair", [])]
+        if not ports:
+            return False, ("没找到手机的配对端口：请先让手机停留在「无线调试 → 使用配对码配对设备」"
+                           "弹窗上（配对端口只在弹窗打开时广播），或点「手动填端口」填配对端口。")
+    last = ""
+    for pp in ports:
+        ok, out = adb_pair_device(ip, pp, pair_code, timeout=timeout)
+        if ok:
+            return True, out
+        last = out
+    return False, last or "配对失败：请检查配对码（手机弹窗里的 6 位数字）"
+
+
+def adb_install_apk(apk_path, ip, port=None, timeout=600):
+    """把 APK 安装到指定设备。返回 (是否成功, 说明)"""
+    apk = Path(str(apk_path))
+    if not apk.is_file():
+        return False, "APK 文件不存在：%s" % apk
+    if not apk.name.lower().endswith(".apk"):
+        return False, "不是 APK 文件：%s" % apk.name
+    addr, err = _adb_ensure_device(ip, _adb_candidate_ports(port))
+    if not addr:
+        return False, err
+    code, out = _adb_run(["-s", addr, "install", "-r", "-d", str(apk)], timeout=timeout)
+    low = out.lower()
+    if "success" in low:
+        return True, "已安装到 %s（%s）" % (addr, apk.name)
+    if "install_failed_update_incompatible" in low:
+        return False, "安装失败：手机上已装版本签名不同，请先卸载旧版再试"
+    if "install_failed_version_downgrade" in low:
+        return False, "安装失败：手机上的版本更高（未允许降级）"
+    if "device unauthorized" in low:
+        return False, "安装失败：设备未授权调试，请在手机上点「允许」"
+    if "no devices" in low or "not found" in low or "device offline" in low:
+        return False, "安装失败：设备连接已断开，请重新连接后再试"
+    tail = out.splitlines()[-1] if out else ("adb 返回码 %s" % code)
+    return False, "安装失败：%s" % tail
+
+
+def adb_push_file(local_path, ip, remote_dir="/sdcard/Download/", port=None, timeout=600):
+    """把普通文件推送到 Android 设备的 Download 目录（手机文件管理器/下载里直接能看到）。
+    返回 (是否成功, 说明)"""
+    f = Path(str(local_path))
+    if not f.is_file():
+        return False, "文件不存在：%s" % f
+    addr, err = _adb_ensure_device(ip, _adb_candidate_ports(port))
+    if not addr:
+        return False, err
+    remote = str(remote_dir or "/sdcard/Download/")
+    if not remote.endswith("/"):
+        remote += "/"
+    code, out = _adb_run(["-s", addr, "push", str(f), remote + f.name], timeout=timeout)
+    low = out.lower()
+    if code == 0 and "error" not in low and "failed" not in low:
+        return True, "已发送到 %s 的 %s%s" % (addr.split(":")[0], remote, f.name)
+    tail = out.splitlines()[-1] if out else ("adb 返回码 %s" % code)
+    return False, "发送失败：%s" % tail
+
+
+_SHARE_CSS = """
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{min-height:100vh;background:#070d18;color:#e9f1ff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.5;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:-2;background:radial-gradient(900px 520px at 12% -8%,rgba(47,155,255,.28),transparent 60%),radial-gradient(760px 480px at 105% 0%,rgba(55,211,153,.16),transparent 55%),radial-gradient(700px 500px at 50% 115%,rgba(124,92,255,.14),transparent 60%),#070d18}
+body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.35;background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);background-size:44px 44px;-webkit-mask-image:radial-gradient(ellipse at top,black 20%,transparent 75%);mask-image:radial-gradient(ellipse at top,black 20%,transparent 75%)}
+.wrap{max-width:820px;margin:0 auto;padding:26px 18px 56px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:20px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo{width:42px;height:42px;flex:none;border-radius:13px;display:flex;align-items:center;justify-content:center;font-weight:800;letter-spacing:.5px;font-size:15px;color:#fff;background:linear-gradient(135deg,#2f9bff,#1a6fd0 55%,#37d399);box-shadow:0 8px 26px rgba(47,155,255,.35)}
+.t1{font-size:14px;font-weight:700;letter-spacing:.3px;color:#eaf2ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.t2{font-size:12px;color:#8ea4c4;display:flex;align-items:center;gap:6px}
+.dot{width:7px;height:7px;border-radius:50%;background:#37d399;box-shadow:0 0 0 4px rgba(55,211,153,.15);display:inline-block}
+.logout{flex:none;font-size:12px;color:#8ea4c4;text-decoration:none;padding:7px 12px;border-radius:999px;border:1px solid rgba(140,170,220,.22);background:rgba(19,28,46,.6)}
+.hero{position:relative;overflow:hidden;border-radius:22px;padding:26px 26px 22px;margin-bottom:18px;border:1px solid rgba(120,160,220,.18);background:linear-gradient(160deg,rgba(23,38,64,.92),rgba(14,22,38,.94));box-shadow:0 24px 60px rgba(0,0,0,.35)}
+.hero::before{content:"";position:absolute;inset:0 0 auto 0;height:3px;background:linear-gradient(90deg,#2f9bff,#37d399,#2f9bff);opacity:.9}
+.eyebrow{font-size:11px;letter-spacing:2.4px;color:#6fb9ff;font-weight:700;margin-bottom:8px}
+.hero h1{margin:0 0 8px;font-size:27px;line-height:1.25;font-weight:800;letter-spacing:.2px}
+.hero p{margin:0 0 16px;color:#9db1cf;font-size:14px;max-width:580px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:#cfe0f8;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);padding:6px 12px;border-radius:999px;white-space:nowrap}
+.chip::before{content:"";width:6px;height:6px;border-radius:50%;background:#3fa4ff;box-shadow:0 0 8px rgba(63,164,255,.8)}
+.chip.alt::before{background:#37d399;box-shadow:0 0 8px rgba(55,211,153,.8)}
+.chip.lockchip{color:#ffe2a8;background:rgba(255,170,60,.12);border-color:rgba(255,170,60,.35)}
+.chip.lockchip::before{background:#ffb454;box-shadow:0 0 8px rgba(255,180,84,.85)}
+.dropzone{margin-bottom:18px;border-radius:20px;border:1.5px dashed rgba(111,185,255,.45);background:rgba(17,28,48,.62);padding:20px 18px;text-align:center;cursor:pointer;transition:border-color .18s,background .18s,transform .18s}
+.dropzone:hover{border-color:#3fa4ff;background:rgba(22,38,66,.78)}
+.dropzone.over{border-color:#37d399;background:rgba(23,52,58,.8);transform:scale(1.005)}
+.dz-icon{width:44px;height:44px;margin:0 auto 8px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:800;color:#0b1220;background:linear-gradient(135deg,#5fb7ff,#37d399);box-shadow:0 8px 22px rgba(47,155,255,.3)}
+.dz-title{font-size:14px;font-weight:700;color:#eef5ff}
+.dz-sub{font-size:12px;color:#8298b8;margin-top:3px}
+.tasks{display:flex;flex-direction:column;gap:8px;margin-top:14px;text-align:left}
+.tasks:empty{display:none}
+.task{background:rgba(8,15,28,.7);border:1px solid rgba(120,160,220,.16);border-radius:12px;padding:9px 12px}
+.task-top{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:#dbe8fb}
+.task-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.task-state{color:#8ea4c4;flex:none}
+.bar{height:5px;border-radius:99px;background:rgba(255,255,255,.08);margin-top:7px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#2f9bff,#37d399);transition:width .15s linear}
+.task.ok .bar i{background:#37d399}
+.task.err .bar i{background:#ff5f6d}
+.task.err .task-state{color:#ff8088}
+.panel{border-radius:22px;border:1px solid rgba(120,160,220,.16);background:rgba(15,24,41,.78);overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.28)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px 12px;border-bottom:1px solid rgba(120,160,220,.1)}
+.panel-head h2{margin:0;font-size:15px;font-weight:700;letter-spacing:.3px}
+.q{width:180px;max-width:46vw;border:1px solid rgba(120,160,220,.22);background:rgba(8,15,28,.7);color:#e9f1ff;border-radius:999px;padding:7px 13px;font-size:12px;outline:none}
+.q:focus{border-color:#3fa4ff;box-shadow:0 0 0 3px rgba(47,155,255,.16)}
+.list{display:flex;flex-direction:column}
+.file{display:flex;align-items:center;gap:12px;padding:12px 16px;text-decoration:none;color:inherit;border-bottom:1px solid rgba(120,160,220,.08);transition:background .15s;animation:rise .28s ease both}
+.file:last-child{border-bottom:0}
+.file:hover{background:rgba(47,155,255,.08)}
+.file:active{background:rgba(47,155,255,.14)}
+.ico{width:40px;height:40px;flex:none;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:800;letter-spacing:.4px;color:#cbd5e1;background:rgba(148,163,184,.16)}
+.ico-img{background:rgba(244,114,182,.16);color:#f9a8d4}.ico-vid{background:rgba(167,139,250,.18);color:#c4b5fd}.ico-aud{background:rgba(52,211,153,.16);color:#6ee7b7}.ico-doc{background:rgba(96,165,250,.18);color:#93c5fd}.ico-zip{background:rgba(251,191,36,.16);color:#fcd34d}.ico-app{background:rgba(251,146,60,.18);color:#fdba74}
+.meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.fname{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsub{font-size:11.5px;color:#8298b8}
+.dl{width:36px;height:36px;flex:none;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:800;color:#8fc6ff;border:1px solid rgba(111,185,255,.3);background:rgba(47,155,255,.1);transition:all .15s}
+.file:hover .dl{color:#08111f;background:#3fa4ff;border-color:#3fa4ff;transform:translateY(1px)}
+.dl.dl-install{width:auto;height:32px;padding:0 14px;border-radius:999px;font-size:12px;font-weight:700;color:#06202a;background:linear-gradient(135deg,#37d399,#2f9bff);border-color:transparent;box-shadow:0 6px 18px rgba(47,155,255,.25)}
+.file:hover .dl.dl-install{color:#04141c;background:linear-gradient(135deg,#5ae6b6,#5fb7ff)}
+.empty{padding:46px 18px;text-align:center;color:#7f94b3}
+.empty .empty-ico{color:#4b6a94;margin-bottom:10px}
+.empty .t{font-size:14px;color:#b9cbe5;font-weight:600}
+.empty .s{font-size:12px;margin-top:4px}
+footer{text-align:center;font-size:12px;color:#63789a;margin-top:22px}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.login-card{width:100%;max-width:380px;border-radius:24px;padding:30px 26px 26px;border:1px solid rgba(120,160,220,.18);background:linear-gradient(165deg,rgba(23,38,64,.94),rgba(14,22,38,.96));box-shadow:0 30px 80px rgba(0,0,0,.45)}
+.lock{width:54px;height:54px;border-radius:17px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:24px;background:linear-gradient(135deg,#2f9bff,#1a6fd0);box-shadow:0 10px 30px rgba(47,155,255,.35)}
+.login-card h1{margin:0;text-align:center;font-size:19px;font-weight:800}
+.login-card p{margin:6px 0 20px;text-align:center;font-size:12.5px;color:#8ea4c4}
+.pin{width:100%;text-align:center;font-size:22px;letter-spacing:8px;font-weight:700;padding:12px 10px;border-radius:14px;border:1px solid rgba(120,160,220,.25);background:rgba(8,15,28,.78);color:#e9f1ff;outline:none}
+.pin:focus{border-color:#3fa4ff;box-shadow:0 0 0 3px rgba(47,155,255,.16)}
+.go{width:100%;margin-top:12px;padding:12px;border:0;border-radius:14px;font-size:14px;font-weight:700;color:#fff;background:linear-gradient(135deg,#2f9bff,#1a7fd4);cursor:pointer;box-shadow:0 10px 26px rgba(47,155,255,.3)}
+.go:active{transform:translateY(1px)}
+.err{margin:0 0 12px;text-align:center;font-size:12.5px;color:#ff8088;background:rgba(255,95,109,.1);border:1px solid rgba(255,95,109,.25);padding:8px 10px;border-radius:11px}
+.lock.lock-ban{background:linear-gradient(135deg,#ff6b74,#b83245);box-shadow:0 10px 30px rgba(255,95,109,.28)}
+.login-card p.sub{font-size:12px;color:#8298b8;margin:0;line-height:1.7}
+@keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+@media (max-width:520px){
+ .wrap{padding:18px 12px 40px}
+ .hero{padding:20px 18px 18px;border-radius:18px}
+ .hero h1{font-size:22px}
+ .logo{width:38px;height:38px;border-radius:12px}
+ .panel-head{padding:14px 14px 10px}
+ .file{padding:11px 13px;gap:10px}
+ .ico{width:36px;height:36px;border-radius:11px;font-size:9.5px}
+ .fname{font-size:13.5px}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+"""
+
+_SHARE_JS = """
+(function(){
+  var q = document.getElementById('q');
+  if (q) {
+    q.addEventListener('input', function(){
+      var k = q.value.trim().toLowerCase();
+      var rows = document.querySelectorAll('.file');
+      for (var i = 0; i < rows.length; i++) {
+        var n = rows[i].getAttribute('data-name') || '';
+        rows[i].style.display = (!k || n.indexOf(k) >= 0) ? '' : 'none';
+      }
+    });
+  }
+  var dz = document.getElementById('drop');
+  var picker = document.getElementById('picker');
+  var tasks = document.getElementById('tasks');
+  if (!dz || !picker || !tasks) return;
+  dz.addEventListener('click', function(e){
+    if (e.target && e.target.closest && e.target.closest('.task')) return;
+    picker.click();
+  });
+  picker.addEventListener('change', function(){
+    if (picker.files && picker.files.length) uploadAll(picker.files);
+    picker.value = '';
+  });
+  ['dragenter','dragover'].forEach(function(ev){
+    dz.addEventListener(ev, function(e){ e.preventDefault(); dz.classList.add('over'); });
+  });
+  ['dragleave','drop'].forEach(function(ev){
+    dz.addEventListener(ev, function(e){ e.preventDefault(); dz.classList.remove('over'); });
+  });
+  dz.addEventListener('drop', function(e){
+    var f = e.dataTransfer && e.dataTransfer.files;
+    if (f && f.length) uploadAll(f);
+  });
+  function uploadAll(list){
+    var arr = Array.prototype.slice.call(list);
+    var chain = Promise.resolve();
+    var failed = 0;
+    arr.forEach(function(file){
+      chain = chain.then(function(){ return uploadOne(file).then(function(ok){ if (!ok) failed++; }); });
+    });
+    chain.then(function(){
+      if (failed) alert(failed + ' 个文件上传失败，请检查后重试');
+      location.reload();
+    });
+  }
+  function uploadOne(file){
+    return new Promise(function(resolve){
+      var row = document.createElement('div');
+      row.className = 'task';
+      var top = document.createElement('div');
+      top.className = 'task-top';
+      var nm = document.createElement('span');
+      nm.className = 'task-name';
+      nm.textContent = file.name;
+      var st = document.createElement('span');
+      st.className = 'task-state';
+      st.textContent = '等待中';
+      top.appendChild(nm); top.appendChild(st);
+      var bar = document.createElement('div');
+      bar.className = 'bar';
+      var fill = document.createElement('i');
+      bar.appendChild(fill);
+      row.appendChild(top); row.appendChild(bar);
+      tasks.appendChild(row);
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/upload?name=' + encodeURIComponent(file.name), true);
+      xhr.upload.onprogress = function(e){
+        if (e.lengthComputable) {
+          var pct = Math.round(e.loaded / e.total * 100);
+          st.textContent = pct + '%';
+          fill.style.width = pct + '%';
+        }
+      };
+      xhr.onload = function(){
+        var ok = xhr.status === 200;
+        row.className = 'task ' + (ok ? 'ok' : 'err');
+        fill.style.width = '100%';
+        if (ok) { st.textContent = '完成'; }
+        else {
+          var msg = '失败';
+          try { msg = JSON.parse(xhr.responseText).error || msg; } catch(err) {}
+          st.textContent = msg;
+        }
+        resolve(ok);
+      };
+      xhr.onerror = function(){
+        row.className = 'task err';
+        st.textContent = '网络错误';
+        resolve(false);
+      };
+      xhr.send(file);
+    });
+  }
+})();
+"""
+
+_SHARE_PAGE_TPL = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070d18">
+<title>文件共享 · SmartRoute</title>
+<style>__CSS__</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="top">
+    <div class="brand">
+      <div class="logo">SR</div>
+      <div>
+        <div class="t1">SmartRoute · 文件共享</div>
+        <div class="t2"><span class="dot"></span>局域网在线</div>
+      </div>
+    </div>
+    __LOGOUT__
+  </header>
+
+  <section class="hero">
+    <div class="eyebrow">LAN FILE SHARE</div>
+    <h1>同一 Wi‑Fi，直接取文件</h1>
+    <p>手机、平板、另一台电脑，用浏览器打开这个地址就能下载；不用装 App，也不走外网。</p>
+    <div class="chips">__CHIPS__</div>
+  </section>
+
+  __UPLOADER__
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>共享文件</h2>
+      <input id="q" class="q" placeholder="搜索文件名…" autocomplete="off" __QSTYLE__>
+    </div>
+    <div class="list">__ROWS__</div>
+  </section>
+
+  <footer>SmartRoute 局域网文件共享 · 只在当前网络内可访问，离开这个 Wi‑Fi 就打不开</footer>
+</main>
+<script>__JS__</script>
+</body>
+</html>
+"""
+
+_SHARE_UPLOADER_TPL = """  <section class="dropzone" id="drop">
+    <input id="picker" type="file" multiple hidden>
+    <div class="dz-icon">↑</div>
+    <div class="dz-title">点击选择文件，或把文件拖到这里上传</div>
+    <div class="dz-sub">可以一次选多个 · 单个文件最大 __MAXUP__</div>
+    <div id="tasks" class="tasks"></div>
+  </section>
+"""
+
+_SHARE_LOGIN_TPL = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070d18">
+<title>输入口令 · SmartRoute 文件共享</title>
+<style>__CSS__</style>
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+    <div class="lock">🔒</div>
+    <h1>该文件共享已设置访问口令</h1>
+    <p>请输入电脑上显示的访问口令</p>
+    <form method="post" action="/login" autocomplete="off">
+      __ERR__
+      <input class="pin" name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="口令" autofocus autocomplete="off">
+      <button class="go" type="submit">进入文件共享</button>
+    </form>
+  </div>
+</div>
+</body>
+</html>
+"""
+
+
+_SHARE_BLOCKED_TPL = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070d18">
+<title>未授权设备 · SmartRoute 文件共享</title>
+<style>__CSS__</style>
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+    <div class="lock lock-ban">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M9.5 14.5l5 3M14.5 14.5l-5 3"/></svg>
+    </div>
+    <h1>此分享已锁定给指定设备</h1>
+    <p>分享对象：__NAME__</p>
+    <p class="sub">当前设备（__IP__）不在授权范围内。<br>如果这正是接收方的设备，请确认连着同一个 Wi‑Fi；如果要换设备接收，请在电脑端「文件共享 → 分享对象」里重新锁定。</p>
+  </div>
+</div>
+</body>
+</html>
+"""
+
+
+def _share_blocked_html(dev_name, client_ip=""):
+    page = _SHARE_BLOCKED_TPL.replace("__CSS__", _SHARE_CSS)
+    page = page.replace("__NAME__", html.escape(str(dev_name or "指定设备")))
+    page = page.replace("__IP__", html.escape(str(client_ip or "未知")))
+    return page
+
+
+def _share_ext_style(name):
+    """按扩展名给文件配个颜色标签（用扩展名文字代替 emoji，各平台渲染一致）"""
+    ext = os.path.splitext(str(name))[1].lower().lstrip(".")
+    tag = (ext[:4].upper() if ext else "") or "FILE"
+    if ext in ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "ico", "tif", "tiff"):
+        return "ico-img", tag
+    if ext in ("mp4", "mkv", "mov", "avi", "wmv", "webm", "flv", "m4v", "ts", "rmvb"):
+        return "ico-vid", tag
+    if ext in ("mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "ape"):
+        return "ico-aud", tag
+    if ext in ("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
+               "csv", "json", "rtf", "epub"):
+        return "ico-doc", tag
+    if ext in ("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"):
+        return "ico-zip", tag
+    if ext in ("apk", "exe", "msi", "dmg", "deb", "bat", "cmd", "jar", "ipa"):
+        return "ico-app", tag
+    return "", tag
+
+
+def _share_row_html(f, install=False):
+    name = str(f.get("name") or "")
+    cls, icon = _share_ext_style(name)
+    href = "/f/" + quote(name, safe="")
+    mtime = time.strftime("%m-%d %H:%M", time.localtime(float(f.get("mtime") or 0)))
+    if install and name.lower().endswith(".apk"):
+        dl = '<span class="dl dl-install">安装</span>'
+    else:
+        dl = '<span class="dl">↓</span>'
+    return ('<a class="file" href="%s" download data-name="%s">'
+            '<span class="ico %s">%s</span>'
+            '<span class="meta"><span class="fname">%s</span>'
+            '<span class="fsub">%s · %s</span></span>'
+            '%s</a>') % (
+        href, html.escape(name.lower(), quote=True), cls, icon,
+        html.escape(name), _fmt_size(f.get("size")), mtime, dl)
+
+
+def _share_page_html(files, stats=None, upload=False, has_pin=False,
+                     max_upload=SHARE_MAX_UPLOAD, locked_name=""):
+    stats = stats or {}
+    total = sum(int(f.get("size") or 0) for f in files)
+    if files:
+        rows_html = "".join(_share_row_html(f, install=bool(locked_name)) for f in files)
+    else:
+        rows_html = ('<div class="empty">'
+                     '<svg class="empty-ico" viewBox="0 0 48 48" width="46" height="46" fill="none" '
+                     'stroke="currentColor" stroke-width="2.4" stroke-linecap="round" '
+                     'stroke-linejoin="round"><path d="M6 14a4 4 0 0 1 4-4h9l4 5h15a4 4 0 0 1 4 4v15a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4V14z"/></svg>'
+                     '<div class="t">共享文件夹还是空的</div>'
+                     '<div class="s">在电脑上点「+ 添加文件」，文件就会出现在这里</div></div>')
+    chips = ['<span class="chip">%d 个文件</span>' % len(files),
+             '<span class="chip alt">总计 %s</span>' % _fmt_size(total)]
+    if locked_name:
+        chips.insert(0, '<span class="chip lockchip">已锁定 · 仅「%s」可访问</span>'
+                     % html.escape(str(locked_name)))
+    if stats.get("downloads"):
+        chips.append('<span class="chip">已下载 %d 次</span>' % int(stats["downloads"]))
+    if stats.get("uploads"):
+        chips.append('<span class="chip alt">已上传 %d 次</span>' % int(stats["uploads"]))
+    uploader = (_SHARE_UPLOADER_TPL.replace("__MAXUP__", _fmt_size(max_upload))
+                if upload else "")
+    page = _SHARE_PAGE_TPL
+    page = page.replace("__CSS__", _SHARE_CSS)
+    page = page.replace("__ROWS__", rows_html)
+    page = page.replace("__CHIPS__", "".join(chips))
+    page = page.replace("__UPLOADER__", uploader)
+    page = page.replace("__LOGOUT__",
+                        '<a class="logout" href="/logout">退出</a>' if has_pin else "")
+    page = page.replace("__JS__", _SHARE_JS)
+    page = page.replace("__QSTYLE__", "" if files else 'style="display:none"')
+    return page
+
+
+def _share_login_html(error=""):
+    err = ('<div class="err">%s</div>' % html.escape(error)) if error else ""
+    return _SHARE_LOGIN_TPL.replace("__CSS__", _SHARE_CSS).replace("__ERR__", err)
+
+
+class ShareServer(_ListenPortMixin, ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+class ShareHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "SmartRouteShare/1.0"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    # ---------- 公共工具 ----------
+    def _ip_allowed(self):
+        """来源设备是否允许访问共享（锁定后只有锁定设备 + 本机放行）"""
+        try:
+            ip = self.client_address[0]
+        except Exception:
+            ip = ""
+        return share_ip_allowed(ip)
+
+    def _authed(self):
+        if share_device_ip():
+            # 锁定设备已在入口按 IP 校验过，直接放行，不再要求口令
+            return True
+        pin = str(share_cfg().get("pin") or "").strip()
+        if not pin:
+            return True
+        raw = self.headers.get("Cookie") or ""
+        want = _share_token(pin)
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "sr_share" and hmac.compare_digest(v, want):
+                return True
+        return False
+
+    def _content_length(self):
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return None
+        try:
+            n = int(raw)
+        except Exception:
+            return None
+        return n if n >= 0 else None
+
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False),
+                   "application/json; charset=utf-8")
+
+    # ---------- GET / HEAD ----------
+    def do_GET(self):
+        try:
+            if not self._ip_allowed():
+                self._send(403, _share_blocked_html(share_device_name(),
+                                                    self.client_address[0]),
+                           "text/html; charset=utf-8")
+                return
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            if path in ("/", "/index.html"):
+                self._handle_index()
+            elif path == "/logout":
+                self._send(303, b"", "text/plain; charset=utf-8", {
+                    "Location": "/",
+                    "Set-Cookie": "sr_share=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+                })
+            elif path.startswith("/f/"):
+                self._handle_download(path[3:])
+            elif path == "/favicon.ico":
+                self._send(204, b"")
+            else:
+                self._send(404, "404 · 页面不存在")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:
+            try:
+                self._send(500, "服务器内部错误：%s" % e)
+            except Exception:
+                pass
+
+    do_HEAD = do_GET
+
+    def _handle_index(self):
+        if not self._authed():
+            self._send(200, _share_login_html(), "text/html; charset=utf-8")
+            return
+        # 打开页面就记下设备 UA 里的型号名（扫描列表里能显示型号；锁定设备还自动补全名字）
+        ip = self.client_address[0]
+        try:
+            visitor = record_share_visitor(ip, self.headers.get("User-Agent"))
+        except Exception:
+            visitor = ""
+        locked_ip = share_device_ip()
+        if locked_ip and ip == locked_ip and visitor:
+            try:
+                dev = share_device()
+                cur = str(dev.get("name") or "").strip()
+                # 空名直接填；泛化名（安卓手机/Windows 电脑）升级成具体型号；自己改过的名字不动
+                if not cur or _ua_rank(visitor) > _ua_rank(cur):
+                    dev["name"] = visitor[:40]
+                    save_rules_quiet()
+                    log("已自动识别锁定设备：%s" % visitor, "自动")
+            except Exception:
+                pass
+        files = share_files()
+        with SHARE_STATS_LOCK:
+            snap = dict(SHARE_STATS)
+        locked = share_device_name() if locked_ip else ""
+        page = _share_page_html(files, snap,
+                                upload=bool(share_cfg().get("allow_upload")),
+                                has_pin=bool(str(share_cfg().get("pin") or "").strip()) and not locked,
+                                locked_name=locked)
+        self._send(200, page, "text/html; charset=utf-8")
+
+    def _handle_download(self, name):
+        if not self._authed():
+            self._send(401, "需要访问口令：请先打开首页输入口令，再点文件下载。")
+            return
+        if (not name or name.startswith(".") or "/" in name or "\\" in name
+                or "\x00" in name):
+            self._send(404, "文件不存在")
+            return
+        root = share_dir().resolve()
+        try:
+            target = (root / name).resolve()
+        except Exception:
+            self._send(404, "文件不存在")
+            return
+        if target.parent != root or not target.is_file():
+            self._send(404, "文件不存在")
             return
         try:
-            path = str(icon_path)
-            if Path(path).exists():
-                self.hicon = user32.LoadImageW(
-                    0, path, 1, 0, 0, 0x10
-                )  # IMAGE_ICON, LR_LOADFROMFILE
-            self.notify = NOTIFYICONDATAW()
-            self.notify.cbSize = ctypes.sizeof(self.notify)
-            self.notify.hwnd = hwnd
-            self.notify.uID = 1001
-            self.notify.uFlags = 1 | 2 | 4  # MESSAGE | ICON | TIP
-            self.notify.uCallbackMessage = 0x0400 + 100
-            self.notify.hIcon = self.hicon
-            self.notify.szTip.value = "智能路由 · 自动分流"
-            shell32.Shell_NotifyIconW(0, ctypes.byref(self.notify))  # NIM_ADD
+            total = int(target.stat().st_size)
+            f = open(str(target), "rb")
+        except Exception:
+            self._send(404, "文件不存在")
+            return
+        try:
+            ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            start, end, partial = 0, max(0, total - 1), False
+            rng = (self.headers.get("Range") or "").strip()
+            if rng.startswith("bytes=") and "," not in rng and total > 0:
+                a, sep, b = rng[6:].strip().partition("-")
+                if sep:
+                    try:
+                        if a == "":
+                            n = int(b)
+                            if n > 0:
+                                start, end, partial = max(0, total - n), total - 1, True
+                        else:
+                            start = int(a)
+                            end = min(int(b) if b else total - 1, total - 1)
+                            if not (0 <= start <= end):
+                                self._send(416, b"", "text/plain; charset=utf-8",
+                                           {"Content-Range": "bytes */%d" % total})
+                                return
+                            partial = True
+                    except ValueError:
+                        start, end, partial = 0, total - 1, False
+            length = (end - start + 1) if total > 0 else 0
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+            ascii_name = target.name.encode("ascii", "ignore").decode() or "download"
+            ascii_name = ascii_name.replace('"', "")
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="%s"; filename*=UTF-8\'\'%s'
+                % (ascii_name, quote(target.name, safe="")))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            sent = 0
+            if total > 0:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        break
+                    remaining -= len(chunk)
+                    sent += len(chunk)
+            _share_bump("downloads", 1)
+            _share_bump("sent", sent)
+            if start == 0:
+                log("局域网共享：%s 下载了「%s」（%s）"
+                    % (self.client_address[0], target.name, _fmt_size(sent)), "自动")
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    # ---------- POST ----------
+    def do_POST(self):
+        try:
+            if not self._ip_allowed():
+                self._send(403, _share_blocked_html(share_device_name(),
+                                                    self.client_address[0]),
+                           "text/html; charset=utf-8")
+                return
+            parts = urlsplit(self.path)
+            if parts.path == "/login":
+                self._handle_login()
+            elif parts.path == "/upload":
+                self._handle_upload(parts)
+            else:
+                self._send(404, "404")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
         except Exception as e:
-            log("托盘图标创建失败（不影响使用）：%s" % e, "警告")
+            try:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            except Exception:
+                pass
+
+    def _handle_login(self):
+        length = self._content_length()
+        if length is None or length > 4096:
+            self._send(400, "请求无效")
+            return
+        body = self.rfile.read(length).decode("utf-8", "replace")
+        pin = ""
+        for k, v in parse_qsl(body, keep_blank_values=True):
+            if k == "pin":
+                pin = v.strip()
+        want = str(share_cfg().get("pin") or "").strip()
+        if want and hmac.compare_digest(pin, want):
+            self._send(303, b"", "text/plain; charset=utf-8", {
+                "Location": "/",
+                "Set-Cookie": ("sr_share=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                               % _share_token(want)),
+            })
+        else:
+            self._send(401, _share_login_html(error="口令不对，再试一次"), "text/html; charset=utf-8")
+
+    def _handle_upload(self, parts):
+        if not self._authed():
+            self._send_json(401, {"ok": False, "error": "需要访问口令"})
+            return
+        if not bool(share_cfg().get("allow_upload")):
+            self._send_json(403, {"ok": False, "error": "本机未开启上传"})
+            return
+        qs = parse_qs(parts.query)
+        name = _share_safe_name((qs.get("name") or [""])[0])
+        if not name:
+            self._send_json(400, {"ok": False, "error": "文件名无效"})
+            return
+        length = self._content_length()
+        if length is None:
+            self._send_json(411, {"ok": False, "error": "缺少 Content-Length"})
+            return
+        if length > SHARE_MAX_UPLOAD:
+            self._send_json(413, {"ok": False, "error": "超过单个文件大小上限"})
+            return
+        folder = share_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target = _share_unique_path(folder, name)
+            tmp = folder / (".upload-%s.part" % os.urandom(4).hex())
+            remaining = length
+            got = 0
+            try:
+                with open(str(tmp), "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError("上传中断")
+                        f.write(chunk)
+                        remaining -= len(chunk)
+                        got += len(chunk)
+                if target.exists():
+                    target = _share_unique_path(folder, name)
+                os.replace(str(tmp), str(target))
+            except Exception:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                raise
+        except Exception as e:
+            self._send_json(500, {"ok": False, "error": "保存失败：%s" % e})
+            return
+        SHARE_REV[0] += 1
+        _share_bump("uploads", 1)
+        _share_bump("recv", got)
+        log("局域网共享：%s 上传了「%s」（%s）"
+            % (self.client_address[0], target.name, _fmt_size(got)), "自动")
+        self._send_json(200, {"ok": True, "name": target.name, "size": got})
+
+
+def start_share_server(port=None):
+    """启动局域网文件共享服务，返回 (是否成功, 错误说明)"""
+    global SHARE_SERVER, SHARE_PORT
+    if SHARE_SERVER is not None:
+        return True, ""
+    try:
+        p = share_port() if port is None else int(port)
+    except Exception:
+        p = DEFAULT_SHARE_PORT
+    try:
+        srv = ShareServer(("0.0.0.0", p), ShareHandler)
+    except Exception as e:
+        return False, "端口 %s 无法监听：%s" % (p, e)
+    SHARE_SERVER = srv
+    SHARE_PORT = int(srv.server_address[1])
+    with SHARE_STATS_LOCK:
+        SHARE_STATS["started"] = time.time()
+    threading.Thread(target=srv.serve_forever, name="share-server", daemon=True).start()
+    return True, ""
+
+
+def stop_share_server():
+    global SHARE_SERVER
+    srv = SHARE_SERVER
+    SHARE_SERVER = None
+    if srv is None:
+        return
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+
+
+def share_running():
+    return SHARE_SERVER is not None
+
+
+# ============================================================
+# 托盘（纯系统 API，无第三方依赖）
+# ============================================================
+# 托盘回调消息：用 WM_APP 区段，避开 Tk 自己使用的消息号
+TRAY_CALLBACK_MSG = 0x8000 + 100
+
+
+class TrayIcon:
+    """托盘图标：注册失败（如登录初期任务栏还没就绪）会自动重试；
+    重试耗尽而主窗口仍藏着时主动把窗口显示出来，避免变成看不见的幽灵进程。"""
+
+    MAX_RETRY = 30
+
+    def __init__(self, hwnd, icon_path, on_show, on_exit, root=None):
+        self.hwnd = hwnd
+        self.icon_path = icon_path
+        self.on_show = on_show
+        self.on_exit = on_exit
+        self.root = root
+        self.hicon = None
+        self.notify = None
+        self.added = False
+        self._retries = 0
+        if IS_WIN:
+            self.add()
+
+    def add(self):
+        """注册 / 刷新托盘图标，返回是否成功；失败会自动安排重试"""
+        if not IS_WIN:
+            return False
+        try:
+            if not self.hicon:
+                self.hicon = _load_tray_icon(self.icon_path)
+            if self.notify is None:
+                self.notify = NOTIFYICONDATAW()
+                self.notify.cbSize = ctypes.sizeof(self.notify)
+                self.notify.hwnd = self.hwnd
+                self.notify.uID = 1001
+                self.notify.uFlags = 1 | 2 | 4  # MESSAGE | ICON | TIP
+                self.notify.uCallbackMessage = TRAY_CALLBACK_MSG
+                self.notify.szTip = "智能路由 · 自动分流"
+            self.notify.hIcon = self.hicon
+            ok = bool(shell32.Shell_NotifyIconW(0, ctypes.byref(self.notify)))  # NIM_ADD
+            if not ok:
+                ok = bool(shell32.Shell_NotifyIconW(1, ctypes.byref(self.notify)))  # NIM_MODIFY
+            self.added = ok
+            if ok:
+                self._retries = 0
+            else:
+                if self._retries == 0:
+                    log("托盘图标暂时创建失败（可能是任务栏尚未就绪），正在重试…", "警告")
+                self._schedule_retry()
+            return ok
+        except Exception as e:
+            self.added = False
+            if self._retries == 0:
+                log("托盘图标创建失败：%s" % e, "警告")
+            self._schedule_retry()
+            return False
+
+    def readd(self):
+        """资源管理器重启（TaskbarCreated）后重新挂上托盘图标"""
+        self.added = False
+        self._retries = 0
+        return self.add()
+
+    def _schedule_retry(self):
+        if self.root is None:
+            return
+        if self._retries >= self.MAX_RETRY:
+            # 一直建不起来：如果窗口正藏着，就把它显示出来，保证用户还找得到程序
+            try:
+                if self.root.state() == "withdrawn" and callable(self.on_show):
+                    self.root.after(0, self.on_show)
+            except Exception:
+                pass
+            return
+        self._retries += 1
+        try:
+            self.root.after(1000, self._retry_tick)
+        except Exception:
+            pass
+
+    def _retry_tick(self):
+        if not IS_WIN or self.added:
+            return
+        if self.root is not None:
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+        self.add()
 
     def remove(self):
-        if self.notify and IS_WIN:
+        if self.added and self.notify and IS_WIN:
             try:
                 shell32.Shell_NotifyIconW(2, ctypes.byref(self.notify))  # NIM_DELETE
             except Exception:
                 pass
+        self.added = False
 
 
 if IS_WIN:
@@ -5099,6 +8706,34 @@ if IS_WIN:
         ]
 
     shell32 = ctypes.windll.shell32
+
+    # 64 位下必须声明参数 / 返回值类型，否则句柄和指针会被截断成 32 位
+    # （不声明时 LoadImageW 返回的 HICON 会被截断，SetWindowLongPtrW 传指针直接抛 OverflowError）
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                  ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadIconW.restype = wintypes.HANDLE
+
+
+def _load_tray_icon(icon_path):
+    """加载托盘图标：优先 ico 文件；失败退回系统默认图标，避免用空句柄注册出空白图标"""
+    if not IS_WIN:
+        return None
+    h = None
+    try:
+        if icon_path and Path(str(icon_path)).exists():
+            h = user32.LoadImageW(0, str(icon_path), 1, 0, 0, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+    except Exception:
+        h = None
+    if not h:
+        try:
+            h = user32.LoadIconW(None, 32512)  # IDI_APPLICATION 兜底
+        except Exception:
+            h = None
+    return h or None
 
 
 # ============================================================
@@ -6138,6 +9773,1156 @@ def build_gui(config):
     btn(profile_row, "测试", command=test_selected_profile).pack(side="left", padx=(0, 6))
     btn(profile_row, "删除", kind="danger", command=delete_selected_profile).pack(side="left")
     refresh_profile_combo()
+
+    # ---------- 文件共享（局域网互传） ----------
+    share_tab = ttk.Frame(content, padding=12)
+    _register_page(share_tab, "文件共享")
+    share_tab.columnconfigure(0, weight=1)
+    share_tab.rowconfigure(3, weight=1, minsize=120)   # 伸缩空间全给文件列表
+
+    def _wrap_to_width(lbl, pad=30):
+        """让说明文字随窗口宽度自动折行（窗口窄也不横向溢出）"""
+        def _on_cfg(e):
+            w = max(220, int(e.width) - pad)
+            if getattr(lbl, "_wrap_w", None) != w:
+                lbl._wrap_w = w
+                try:
+                    lbl.configure(wraplength=w)
+                except Exception:
+                    pass
+        lbl.bind("<Configure>", _on_cfg)
+
+    share_lead = ttk.Label(
+        share_tab, foreground=MUTED, justify="left", wraplength=520,
+        text="手机 / 平板连同一 Wi‑Fi，打开地址即可直接下载（免口令）；锁定分享对象后仅它能访问，APK 可直推安装。")
+    share_lead.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+    _wrap_to_width(share_lead)
+
+    # 状态卡：开关 + 地址；端口 / 口令 / 上传 / 文件夹收进「设置」折叠区
+    share_hero = tk.Frame(share_tab, bg=CARD, highlightthickness=1,
+                          highlightbackground="#22324d")
+    share_hero.grid(row=1, column=0, sticky="ew")
+    share_hero.columnconfigure(0, weight=1)
+    tk.Frame(share_hero, bg=ACCENT, height=3).grid(row=0, column=0, sticky="ew")
+
+    share_head = tk.Frame(share_hero, bg=CARD)
+    share_head.grid(row=1, column=0, sticky="ew", padx=16, pady=(9, 0))
+    share_stat_var = tk.StringVar(value="")
+    tk.Label(share_head, textvariable=share_stat_var, bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="right")
+    share_en_var = tk.BooleanVar(value=False)
+    ToggleSwitch(share_head, "开启局域网共享", share_en_var,
+                 command=lambda: on_share_toggle(), parent_bg=CARD,
+                 width=50, height=26, font=("微软雅黑", 11, "bold"),
+                 padx=8).pack(side="left")
+    share_state_var = tk.StringVar(value="")
+    share_state_lbl = tk.Label(share_head, textvariable=share_state_var,
+                               bg=CARD, fg=MUTED, font=("微软雅黑", 10, "bold"))
+    share_state_lbl.pack(side="left", padx=10)
+
+    share_url_row = tk.Frame(share_hero, bg=CARD)
+    share_url_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(7, 0))
+    share_url_var = tk.StringVar(value="")
+    share_url_lbl = tk.Label(share_url_row, textvariable=share_url_var, bg="#0d1a2c",
+                             fg=ACCENT, font=("Consolas", 14, "bold"), anchor="w",
+                             padx=12, pady=7, highlightthickness=1,
+                             highlightbackground="#22324d")
+    share_url_lbl.pack(side="left", fill="x", expand=True)
+    btn(share_url_row, "复制地址", kind="accent", command=lambda: copy_share_url(),
+        padx=11, pady=6, font=("微软雅黑", 9)).pack(side="right", padx=(8, 0))
+    btn(share_url_row, "打开网页", command=lambda: open_share_page(),
+        padx=11, pady=6, font=("微软雅黑", 9)).pack(side="right", padx=(6, 0))
+
+    share_alt_var = tk.StringVar(value="")
+    share_alt_lbl = tk.Label(share_hero, textvariable=share_alt_var, bg=CARD, fg=MUTED,
+                             font=("微软雅黑", 9), anchor="w", justify="left")
+    share_alt_lbl.grid(row=3, column=0, sticky="ew", padx=18, pady=(3, 0))
+    _wrap_to_width(share_alt_lbl)
+
+    # 折叠条：设置（端口 / 口令 / 上传 / 文件夹）
+    share_set_open = [False]
+    share_set_bar = tk.Frame(share_hero, bg=CARD, cursor="hand2")
+    share_set_bar.grid(row=4, column=0, sticky="ew", padx=16, pady=(6, 9))
+    share_set_toggle_var = tk.StringVar(value="")
+    share_set_lbl = tk.Label(share_set_bar, textvariable=share_set_toggle_var, bg=CARD,
+                             fg=MUTED, font=("微软雅黑", 9), anchor="w", cursor="hand2")
+    share_set_lbl.pack(side="left", fill="x", expand=True)
+
+    share_set_body = tk.Frame(share_hero, bg=CARD)
+    share_set_body.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
+    share_set_body.grid_remove()
+
+    share_dir_row = tk.Frame(share_set_body, bg=CARD)
+    share_dir_row.pack(fill="x", pady=(0, 6))
+    btn(share_dir_row, "打开文件夹", command=lambda: open_share_folder(),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right")
+    btn(share_dir_row, "更换文件夹", command=lambda: choose_share_folder(),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right", padx=(0, 8))
+    tk.Label(share_dir_row, text="共享文件夹", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left")
+    share_dir_var = tk.StringVar(value="")
+    tk.Label(share_dir_row, textvariable=share_dir_var, bg=CARD, fg=FG, anchor="w",
+             font=("微软雅黑", 9)).pack(side="left", fill="x", expand=True, padx=(8, 8))
+
+    share_opt_row = tk.Frame(share_set_body, bg=CARD)
+    share_opt_row.pack(fill="x")
+    tk.Label(share_opt_row, text="端口", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left")
+    share_port_var = tk.StringVar(value=str(share_port()))
+    share_port_entry = ttk.Entry(share_opt_row, textvariable=share_port_var, width=6)
+    share_port_entry.pack(side="left", padx=(6, 5))
+    btn(share_opt_row, "应用", command=lambda: apply_share_port(),
+        padx=10, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="left")
+    tk.Label(share_opt_row, text="访问口令", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left", padx=(18, 0))
+    share_pin_var = tk.StringVar(value="")
+    share_pin_entry = ttk.Entry(share_opt_row, textvariable=share_pin_var, width=9,
+                                show="•")
+    share_pin_entry.pack(side="left", padx=(6, 5))
+    btn(share_opt_row, "保存", command=lambda: save_share_pin(),
+        padx=10, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="left")
+    share_up_var = tk.BooleanVar(value=False)
+    ToggleSwitch(share_opt_row, "允许上传", share_up_var,
+                 command=lambda: on_share_upload(), parent_bg=CARD,
+                 width=44, height=22, font=("微软雅黑", 9),
+                 padx=8).pack(side="left", padx=(16, 0))
+
+    # 分享对象：可折叠（已锁定时默认收起，把空间留给文件列表）
+    share_dev_card = tk.Frame(share_tab, bg=CARD, highlightthickness=1,
+                              highlightbackground="#22324d")
+    share_dev_card.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+    share_dev_card.columnconfigure(0, weight=1)
+
+    share_dev_head = tk.Frame(share_dev_card, bg=CARD, cursor="hand2")
+    share_dev_head.grid(row=0, column=0, sticky="ew", padx=16, pady=(8, 8))
+    # 按钮先 pack 到右侧，窄窗口下优先级最高
+    btn(share_dev_head, "推送到锁定设备", kind="accent", command=lambda: push_file_clicked(),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right")
+    share_scan_btn = btn(share_dev_head, "扫描局域网设备", command=lambda: scan_lan_clicked(),
+                         padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD)
+    share_scan_btn.pack(side="right", padx=(0, 8))
+    share_dev_open = [True]
+    share_dev_tog_var = tk.StringVar(value="▾ 分享对象")
+    share_dev_tog_lbl = tk.Label(share_dev_head, textvariable=share_dev_tog_var, bg=CARD,
+                                 fg=FG, font=("微软雅黑", 11, "bold"), cursor="hand2")
+    share_dev_tog_lbl.pack(side="left")
+    share_dev_state_var = tk.StringVar(value="")
+    share_dev_state_lbl = tk.Label(share_dev_head, textvariable=share_dev_state_var,
+                                   bg=CARD, fg=MUTED, font=("微软雅黑", 9, "bold"),
+                                   cursor="hand2")
+    share_dev_state_lbl.pack(side="left", padx=(10, 0))
+
+    share_dev_body = tk.Frame(share_dev_card, bg=CARD)
+    share_dev_body.grid(row=1, column=0, sticky="ew")
+    share_dev_body.columnconfigure(0, weight=1)
+
+    share_pick_row = tk.Frame(share_dev_body, bg=CARD)
+    share_pick_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(0, 0))
+    tk.Label(share_pick_row, text="已发现设备", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left")
+    share_pick_var = tk.StringVar(value="")
+    share_pick_combo = ttk.Combobox(share_pick_row, textvariable=share_pick_var,
+                                    state="readonly", width=40)
+    share_pick_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+    share_pick_combo.bind("<<ComboboxSelected>>", lambda e: on_share_pick())
+    share_pick_var.set("（还没扫描 · 可直接在下面填 IP 和名称）")
+
+    share_form_row = tk.Frame(share_dev_body, bg=CARD)
+    share_form_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(7, 0))
+    tk.Label(share_form_row, text="IP 地址", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left")
+    share_ip_var = tk.StringVar(value="")
+    share_ip_entry = ttk.Entry(share_form_row, textvariable=share_ip_var, width=14)
+    share_ip_entry.pack(side="left", padx=(6, 12))
+    tk.Label(share_form_row, text="设备名称", bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left")
+    share_name_var = tk.StringVar(value="")
+    share_name_entry = ttk.Entry(share_form_row, textvariable=share_name_var, width=14)
+    share_name_entry.pack(side="left", padx=(6, 10))
+    btn(share_form_row, "锁定到此设备", kind="accent", command=lambda: lock_share_clicked(),
+        padx=11, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="left")
+    btn(share_form_row, "解除锁定", command=lambda: unlock_share_clicked(),
+        padx=11, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="left", padx=(6, 0))
+
+    share_dev_tip_var = tk.StringVar(value="")
+    share_dev_tip_lbl = tk.Label(share_dev_body, textvariable=share_dev_tip_var, bg=CARD,
+                                 fg=MUTED, font=("微软雅黑", 9), anchor="w",
+                                 justify="left", wraplength=560)
+    share_dev_tip_lbl.grid(row=2, column=0, sticky="ew", padx=18, pady=(6, 9))
+    _wrap_to_width(share_dev_tip_lbl, pad=40)
+
+    def _update_share_set_bar():
+        arrow = "▾ " if share_set_open[0] else "▸ "
+        sc = share_cfg()
+        pin_on = bool(str(sc.get("pin") or "").strip())
+        parts = [
+            L("端口 %d") % share_port(),
+            L("口令") + (" " + L("开") if pin_on else " " + L("关")),
+            L("上传") + (" " + L("开") if sc.get("allow_upload") else " " + L("关")),
+            L("文件夹") + " " + (share_dir().name or str(share_dir())),
+        ]
+        share_set_toggle_var.set(arrow + L("设置") + "：" + " · ".join(parts))
+
+    def _toggle_share_set(_e=None):
+        share_set_open[0] = not share_set_open[0]
+        if share_set_open[0]:
+            share_set_body.grid()
+        else:
+            share_set_body.grid_remove()
+        _update_share_set_bar()
+
+    for _w in (share_set_bar, share_set_lbl):
+        _w.bind("<Button-1>", _toggle_share_set)
+
+    def _set_share_dev_open(open_it):
+        share_dev_open[0] = bool(open_it)
+        share_dev_tog_var.set(("▾ " if share_dev_open[0] else "▸ ") + L("分享对象"))
+        if share_dev_open[0]:
+            share_dev_body.grid()
+        else:
+            share_dev_body.grid_remove()
+
+    def _toggle_share_dev(_e=None):
+        _set_share_dev_open(not share_dev_open[0])
+
+    for _w in (share_dev_head, share_dev_tog_lbl, share_dev_state_lbl):
+        _w.bind("<Button-1>", _toggle_share_dev)
+
+    # 文件列表卡片（占满剩余高度）
+    share_files_card = tk.Frame(share_tab, bg=CARD, highlightthickness=1,
+                                highlightbackground="#22324d")
+    share_files_card.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+    share_files_card.rowconfigure(1, weight=1)
+    share_files_card.columnconfigure(0, weight=1)
+
+    share_fhead = tk.Frame(share_files_card, bg=CARD)
+    share_fhead.grid(row=0, column=0, sticky="ew", padx=14, pady=(9, 7))
+    btn(share_fhead, "刷新", command=lambda: refresh_share(force=True),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right")
+    btn(share_fhead, "删除选中", kind="danger", command=lambda: delete_share_selected(),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right", padx=(0, 8))
+    btn(share_fhead, "+ 添加文件", kind="accent", command=lambda: add_share_files(),
+        padx=12, pady=5, font=("微软雅黑", 9), parent_bg=CARD).pack(side="right", padx=(0, 8))
+    tk.Label(share_fhead, text="共享文件", bg=CARD, fg=FG,
+             font=("微软雅黑", 11, "bold")).pack(side="left")
+    share_files_info = tk.StringVar(value="")
+    tk.Label(share_fhead, textvariable=share_files_info, bg=CARD, fg=MUTED,
+             font=("微软雅黑", 9)).pack(side="left", padx=(8, 0))
+
+    share_tree_box = tk.Frame(share_files_card, bg=CARD)
+    share_tree_box.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+    share_tree_box.rowconfigure(0, weight=1)
+    share_tree_box.columnconfigure(0, weight=1)
+    share_tree = ttk.Treeview(share_tree_box, columns=("name", "size", "time"),
+                              show="headings", selectmode="extended", height=10)
+    for _cid, _txt, _wd, _mw, _anc, _st in (
+            ("name", "文件名", 340, 160, "w", True),
+            ("size", "大小", 84, 64, "e", False),
+            ("time", "修改时间", 136, 116, "center", False)):
+        share_tree.heading(_cid, text=_txt)
+        share_tree.column(_cid, width=_wd, minwidth=_mw, anchor=_anc, stretch=_st)
+    share_tree.grid(row=0, column=0, sticky="nsew")
+    share_sb = ttk.Scrollbar(share_tree_box, orient="vertical", command=share_tree.yview)
+    share_sb.grid(row=0, column=1, sticky="ns")
+    share_hsb = ttk.Scrollbar(share_tree_box, orient="horizontal", command=share_tree.xview)
+    share_hsb.grid(row=1, column=0, sticky="ew")
+
+    def _tree_xview(first, last):
+        """列内容放得下就收起横向滚动条，放不下才出现"""
+        share_hsb.set(first, last)
+        try:
+            need = not (float(first) <= 0.0 and float(last) >= 1.0)
+            if need and not share_hsb.winfo_ismapped():
+                share_hsb.grid(row=1, column=0, sticky="ew")
+            elif not need and share_hsb.winfo_ismapped():
+                share_hsb.grid_remove()
+        except Exception:
+            pass
+
+    share_tree.configure(yscrollcommand=share_sb.set, xscrollcommand=_tree_xview)
+    share_tree.bind("<Double-1>", lambda e: on_share_tree_double())
+
+    def _tree_wheel(e):
+        try:
+            num = getattr(e, "num", None)
+            if num == 4:
+                share_tree.yview_scroll(-3, "units")
+                return "break"
+            if num == 5:
+                share_tree.yview_scroll(3, "units")
+                return "break"
+            d = int(getattr(e, "delta", 0) or 0)
+            if d:
+                steps = int(round(-d / 120.0 * 3))
+                share_tree.yview_scroll(steps if steps else (-1 if d > 0 else 1), "units")
+                return "break"
+        except Exception:
+            pass
+        return "break"
+
+    for _w in (share_tree, share_tree_box):
+        _w.bind("<MouseWheel>", _tree_wheel)
+        _w.bind("<Button-4>", _tree_wheel)
+        _w.bind("<Button-5>", _tree_wheel)
+
+    share_empty = tk.Label(share_tree_box,
+                           text="共享文件夹还是空的\n点右上角「+ 添加文件」，把要分享的文件放进来",
+                           bg=CARD, fg=MUTED, font=("微软雅黑", 10), justify="center")
+
+    share_tip_var = tk.StringVar(value="")
+    share_tip_lbl = tk.Label(share_tab, textvariable=share_tip_var, bg=BG, fg=MUTED,
+                             font=("微软雅黑", 9), anchor="w", justify="left",
+                             wraplength=560)
+    share_tip_lbl.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+    _wrap_to_width(share_tip_lbl)
+
+    _share_rev_seen = [-1]
+    _share_dev_inited = [False]
+    _share_stat_text = [""]
+    # 局域网设备扫描状态（后台线程写这里，界面定时器读）
+    _share_scan = {"running": False, "devices": [], "done": 0, "total": 0,
+                   "error": "", "finished": False}
+
+    def refresh_share(force=False):
+        """刷新文件列表 / 地址 / 状态（定时器只在文件列表或计数变化时才动手）"""
+        _share_dev_ui()
+        _update_share_set_bar()
+        if not force and _share_rev_seen[0] == SHARE_REV[0] and _share_rev_seen[0] >= 0:
+            with SHARE_STATS_LOCK:
+                _st = dict(SHARE_STATS)
+            _txt = L("下载 %d 次 · 上传 %d 次") % (_st.get("downloads", 0), _st.get("uploads", 0))
+            if _txt != _share_stat_text[0]:
+                _share_stat_text[0] = _txt
+                share_stat_var.set(_txt)
+            if share_running():
+                _u = share_urls()[0]
+                if share_url_var.get() != _u:
+                    share_url_var.set(_u)
+            return
+        _share_rev_seen[0] = SHARE_REV[0]
+        root_dir = share_dir()
+        share_dir_var.set(str(root_dir))
+        files = share_files(root_dir)
+        sel = set(share_tree.selection())
+        share_tree.delete(*share_tree.get_children())
+        for it in files:
+            share_tree.insert("", "end", iid=it["name"], values=(
+                it["name"], _fmt_size(it["size"]),
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(it["mtime"]))))
+        for iid in sel:
+            if share_tree.exists(iid):
+                share_tree.selection_add(iid)
+        total = sum(int(it["size"]) for it in files)
+        if files:
+            share_files_info.set(L("共 %d 个 · %s") % (len(files), _fmt_size(total)))
+            share_empty.place_forget()
+        else:
+            share_files_info.set(L("暂无文件"))
+            share_empty.place(relx=0.5, rely=0.56, anchor="center")
+        if share_running():
+            urls = share_urls()
+            share_url_var.set(urls[0])
+            if len(urls) > 1:
+                share_alt_var.set(L("其它网卡地址：") + "   ".join(urls[1:]))
+                share_alt_lbl.grid()
+            else:
+                share_alt_var.set("")
+                share_alt_lbl.grid_remove()
+            try:
+                port_now = int(SHARE_SERVER.server_address[1])
+            except Exception:
+                port_now = share_port()
+            share_state_var.set(L("● 共享服务运行中  ·  端口 %d") % port_now)
+            share_state_lbl.configure(fg=GREEN)
+        else:
+            share_url_var.set(L("未开启 · 打开开关后这里显示访问地址"))
+            share_alt_var.set("")
+            share_alt_lbl.grid_remove()
+            share_state_var.set(L("○ 共享服务已停止"))
+            share_state_lbl.configure(fg=MUTED)
+        with SHARE_STATS_LOCK:
+            st = dict(SHARE_STATS)
+        _txt = L("下载 %d 次 · 上传 %d 次") % (st.get("downloads", 0), st.get("uploads", 0))
+        _share_stat_text[0] = _txt
+        share_stat_var.set(_txt)
+        _locked_ip = share_device_ip()
+        if bool(share_cfg().get("allow_upload")):
+            parts = [L("上传已开启（仅锁定的设备可传回文件）") if _locked_ip
+                     else L("上传已开启（同一 Wi‑Fi 下知道地址的人都能传文件进来）")]
+        else:
+            parts = [L("上传已关闭（设备只能下载）")]
+        if _locked_ip:
+            parts.append(L("已锁定到「%s」%s（其他设备访问会被拒绝）")
+                         % (share_device_name(), _locked_ip))
+            if str(share_cfg().get("pin") or "").strip():
+                parts.append(L("锁定生效时口令不参与校验（锁定设备免口令）"))
+        elif str(share_cfg().get("pin") or "").strip():
+            parts.append(L("访问口令：已设置"))
+        else:
+            parts.append(L("不需要口令：同一 Wi‑Fi 下打开地址即可直接下载"))
+        share_tip_var.set("  ·  ".join(parts))
+
+    def on_share_toggle():
+        want = bool(share_en_var.get())
+        sc = share_cfg()
+        if want:
+            # 端口输入框里刚改完还没点「应用」就直接开开关：先按输入框的值生效
+            try:
+                typed = int(share_port_var.get().strip())
+                if 1024 <= typed <= 65535 and typed != share_port():
+                    sc["port"] = typed
+            except Exception:
+                main_port = share_port()
+                share_port_var.set(str(main_port))
+            ok, err = start_share_server()
+            if not ok:
+                sc["enabled"] = False
+                share_en_var.set(False)
+                save_rules_quiet()
+                log("局域网共享启动失败：%s" % err, "警告")
+                messagebox.showwarning(
+                    "启动失败",
+                    "局域网共享没能启动：%s\n\n换个端口再试，或检查该端口是否被别的程序占用。" % err)
+                refresh_share(force=True)
+                return
+            sc["enabled"] = True
+            save_rules_quiet()
+            log("局域网共享已开启：%s（共享文件夹：%s）" % (share_urls()[0], share_dir()), "自动")
+        else:
+            stop_share_server()
+            sc["enabled"] = False
+            save_rules_quiet()
+            log("局域网共享已关闭", "自动")
+        refresh_share(force=True)
+
+    def apply_share_port():
+        raw = share_port_var.get().strip()
+        try:
+            p = int(raw)
+            if not (1024 <= p <= 65535):
+                raise ValueError
+        except Exception:
+            messagebox.showinfo("端口无效", "请输入 1024 ~ 65535 之间的端口号，例如 8666。")
+            share_port_var.set(str(share_port()))
+            return
+        old = share_port()
+        if p == old:
+            return
+        sc = share_cfg()
+        was_running = share_running()
+        if was_running:
+            stop_share_server()
+        sc["port"] = p
+        if was_running:
+            ok, err = start_share_server()
+            if not ok:
+                sc["port"] = old
+                ok2, _err2 = start_share_server(old)
+                if not ok2:
+                    sc["enabled"] = False
+                    share_en_var.set(False)
+                save_rules_quiet()
+                log("局域网共享端口修改失败：%s" % err, "警告")
+                messagebox.showwarning(
+                    "端口修改失败",
+                    "端口 %d 无法使用：%s\n已%s。" % (
+                        p, err, ("切回原端口 %d" % old) if ok2 else "停止共享服务"))
+                refresh_share(force=True)
+                return
+        save_rules_quiet()
+        log("局域网共享端口已改为 %d" % p, "自动")
+        refresh_share(force=True)
+
+    def on_share_upload():
+        sc = share_cfg()
+        sc["allow_upload"] = bool(share_up_var.get())
+        save_rules_quiet()
+        log("局域网共享：%s" % ("已允许局域网设备上传文件"
+                              if sc["allow_upload"] else "已关闭上传（只允许下载）"), "自动")
+        refresh_share(force=True)
+
+    def save_share_pin():
+        sc = share_cfg()
+        raw = share_pin_var.get().strip()
+        if raw and not (4 <= len(raw) <= 32):
+            messagebox.showinfo("口令长度不对", "访问口令请设置 4 ~ 32 位；留空表示不设口令。")
+            return
+        if raw == str(sc.get("pin") or ""):
+            return
+        sc["pin"] = raw
+        save_rules_quiet()
+        log("局域网共享访问口令已%s" % ("设置（新设备访问需输入口令）" if raw else "清除"), "自动")
+        refresh_share(force=True)
+
+    def choose_share_folder():
+        from tkinter import filedialog
+        picked = filedialog.askdirectory(title="选择共享文件夹", initialdir=str(share_dir()),
+                                         parent=root)
+        if not picked:
+            return
+        share_cfg()["dir"] = picked
+        save_rules_quiet()
+        log("局域网共享文件夹已切换为：%s" % picked, "自动")
+        refresh_share(force=True)
+
+    def open_share_folder():
+        d = share_dir()
+        try:
+            if IS_WIN:
+                os.startfile(str(d))
+            else:
+                import webbrowser
+                webbrowser.open(d.as_uri())
+        except Exception as e:
+            log("打开共享文件夹失败：%s" % e, "警告")
+
+    def copy_share_url():
+        if not share_running():
+            messagebox.showinfo("提示", "共享服务还没开启，先打开上面的开关。")
+            return
+        url = share_urls()[0]
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(url)
+            root.update_idletasks()
+            share_url_lbl.configure(fg=GREEN)
+            root.after(900, lambda: share_url_lbl.configure(fg=ACCENT))
+            log("已复制局域网共享地址：%s" % url, "自动")
+        except Exception as e:
+            log("复制地址失败：%s" % e, "警告")
+
+    def open_share_page():
+        if not share_running():
+            messagebox.showinfo("提示", "共享服务还没开启，先打开上面的开关。")
+            return
+        import webbrowser
+        webbrowser.open(share_urls()[0])
+
+    def add_share_files():
+        from tkinter import filedialog
+        paths = filedialog.askopenfilenames(title="选择要分享的文件", parent=root)
+        if not paths:
+            return
+        d = share_dir()
+        done, failed = 0, []
+        for src in paths:
+            try:
+                target = _share_unique_path(d, Path(src).name)
+                shutil.copy2(str(src), str(target))
+                done += 1
+            except Exception as e:
+                failed.append("%s（%s）" % (os.path.basename(src), e))
+        if done:
+            SHARE_REV[0] += 1
+            log("已添加 %d 个文件到共享文件夹" % done, "自动")
+        if failed:
+            messagebox.showwarning("部分文件未添加", "\n".join(failed[:6]))
+        refresh_share(force=True)
+
+    def delete_share_selected():
+        sel = share_tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表里选中要移除的文件。")
+            return
+        if not messagebox.askyesno(
+                "移除共享文件",
+                "将从共享文件夹中删除这 %d 个文件（本机磁盘上的文件也会一起删掉）。\n\n确定吗？" % len(sel)):
+            return
+        d = share_dir()
+        root_resolved = d.resolve()
+        n, failed = 0, []
+        for name in sel:
+            try:
+                p = (d / name).resolve()
+                if p.parent == root_resolved and p.is_file():
+                    p.unlink()
+                    n += 1
+            except Exception as e:
+                failed.append("%s（%s）" % (name, e))
+        if n:
+            SHARE_REV[0] += 1
+            log("已从共享文件夹删除 %d 个文件" % n, "自动")
+        if failed:
+            messagebox.showwarning("部分文件未删除", "\n".join(failed[:6]))
+        refresh_share(force=True)
+
+    def open_share_selected_location():
+        sel = share_tree.selection()
+        if not sel:
+            return
+        _open_in_explorer(share_dir() / sel[0])
+
+    # ---------- 分享对象：锁定 / 扫描 / APK 推送安装 ----------
+    def _share_btn_text(b, text):
+        try:
+            b._zh = text
+            b._text = L(text)
+            b.retranslate()
+        except Exception:
+            pass
+
+    def _share_dev_ui():
+        ip = share_device_ip()
+        if not _share_dev_inited[0]:
+            _share_dev_inited[0] = True
+            # 已锁定时「分享对象」默认收起，把高度留给文件列表；未锁定则展开方便扫描/锁定
+            _set_share_dev_open(not ip)
+        else:
+            share_dev_tog_var.set(("▾ " if share_dev_open[0] else "▸ ") + L("分享对象"))
+        if ip:
+            share_dev_state_var.set(L("● 已锁定：%s  ·  %s") % (share_device_name(), ip))
+            share_dev_state_lbl.configure(fg=GREEN)
+            share_dev_tip_var.set(
+                L("仅这台设备能访问（免口令）；选中文件（或双击 APK）点「推送到锁定设备」："
+                  "APK 直接安装，其他文件进手机「下载」目录。"))
+        else:
+            share_dev_state_var.set(L("○ 未锁定 · 同一 Wi‑Fi 下所有设备打开地址都能直接访问"))
+            share_dev_state_lbl.configure(fg=MUTED)
+            share_dev_tip_var.set(
+                L("点「扫描局域网设备」从列表里选中即可锁定（也可以直接填 IP 和名称），"
+                  "锁定后只有它能访问、APK 可直接推送安装。"))
+
+    def _apply_scan_state():
+        st = _share_scan
+        if st["running"]:
+            _share_btn_text(share_scan_btn,
+                            L("正在扫描… %d/%d") % (st["done"], max(st["total"], 1)))
+            return
+        if not st.get("finished"):
+            return
+        st["finished"] = False
+        _share_btn_text(share_scan_btn, "扫描局域网设备")
+        devs = st.get("devices") or []
+        if st.get("error"):
+            log("局域网设备扫描失败：%s" % st["error"], "警告")
+        labels = [share_scan_label(d) for d in devs]
+        share_pick_combo["values"] = labels
+        if labels:
+            share_pick_var.set(L("选择一台设备（共 %d 台）") % len(labels))
+        else:
+            share_pick_var.set(L("没有发现设备 · 可直接填写 IP 和名称"))
+        if devs:
+            log("局域网设备扫描完成：发现 %d 台设备" % len(devs), "自动")
+            nameless = sum(1 for x in devs if not x.get("name") and not x.get("brand")
+                           and not x.get("kind"))
+            if nameless:
+                log("有 %d 台设备读不到名字（多为开了随机 MAC 的手机）：用手机自带浏览器或微信"
+                    "打开一次分享页，之后扫描就会显示型号" % nameless, "自动")
+            # 还没锁定的话，先把最像手机的那台填进输入框（点锁定按钮即可生效）
+            cur = share_ip_var.get().strip()
+            if not share_device_ip() and not any(x["ip"] == cur for x in devs):
+                pick = next((x for x in devs if x.get("kind") == "android"), devs[0])
+                share_ip_var.set(pick["ip"])
+                share_name_var.set(pick.get("name") or share_device_label(
+                    "", pick.get("brand"), pick.get("kind"), pick["ip"]))
+
+    def on_share_pick():
+        idx = share_pick_combo.current()
+        devs = _share_scan.get("devices") or []
+        if not (0 <= idx < len(devs)):
+            return
+        d = devs[idx]
+        ip = d["ip"]
+        real = d.get("name") or ""
+        brand, kind = d.get("brand") or "", d.get("kind") or ""
+        share_ip_var.set(ip)
+        share_name_var.set(real or share_device_label("", brand, kind, ip))
+        prev = share_device()
+        keep_port = prev.get("adb_port") if (prev.get("locked") and prev.get("ip") == ip) else 0
+        try:
+            set_share_lock(ip, real, keep_port, brand=brand, kind=kind)
+        except Exception as e:
+            log("锁定失败：%s" % e, "警告")
+            return
+        save_rules_quiet()
+        log("已锁定分享对象：%s（%s）" % (share_device_name(), ip), "自动")
+        refresh_share(force=True)
+
+    def scan_lan_clicked():
+        if _share_scan["running"]:
+            return
+        _share_scan.update({"running": True, "devices": [], "done": 0, "total": 0,
+                            "error": "", "finished": False})
+        _share_btn_text(share_scan_btn, "正在扫描… 0/0")
+        log("正在扫描局域网设备（约几秒）…", "自动")
+
+        def work():
+            try:
+                devs = discover_lan_devices(
+                    progress=lambda d, t: _share_scan.update({"done": d, "total": t}))
+                _share_scan["devices"] = devs
+            except Exception as e:
+                _share_scan["error"] = str(e)
+            finally:
+                _share_scan["finished"] = True
+                _share_scan["running"] = False
+
+        threading.Thread(target=work, name="share-lan-scan", daemon=True).start()
+
+    def lock_share_clicked():
+        ip = share_ip_var.get().strip()
+        if not ip:
+            messagebox.showinfo("还没填 IP",
+                                "请填写要锁定的设备 IP（例如 192.168.1.23），\n"
+                                "或点「扫描局域网设备」从列表里选一台。")
+            return
+        name = share_name_var.get().strip()
+        brand, kind = "", ""
+        for d in (_share_scan.get("devices") or []):
+            if d.get("ip") == ip:
+                brand, kind = d.get("brand") or "", d.get("kind") or ""
+                # 输入框里只是自动展示名（如「小米设备」）时不写死成 name，等设备打开网页再用型号升级
+                auto = share_device_label("", brand, kind, ip)
+                if (brand or kind) and (not name or name == auto):
+                    name = ""
+                break
+        try:
+            set_share_lock(ip, name, brand=brand, kind=kind)
+        except Exception as e:
+            messagebox.showinfo("IP 地址不对", str(e))
+            return
+        save_rules_quiet()
+        log("分享对象已锁定：%s（%s）" % (share_device_name(), ip), "自动")
+        refresh_share(force=True)
+
+    def unlock_share_clicked():
+        if not share_device_ip():
+            return
+        nm = share_device_name()
+        clear_share_lock()
+        save_rules_quiet()
+        log("已解除分享对象锁定（原设备：%s）" % nm, "自动")
+        refresh_share(force=True)
+
+    def on_share_tree_double():
+        sel = share_tree.selection()
+        if sel and share_device_ip() and sel[0].lower().endswith(".apk"):
+            push_file_clicked()
+            return
+        open_share_selected_location()
+
+    def push_file_clicked():
+        ip = share_device_ip()
+        if not ip:
+            messagebox.showinfo(
+                "先锁定设备",
+                "先在「分享对象」里选择或填写一台设备并锁定，再把文件推送到它上面：\n"
+                "· APK → 直接安装\n"
+                "· 其他文件 → 放进手机的「下载」文件夹")
+            return
+        sel = list(share_tree.selection())
+        if sel:
+            pick_name = next((n for n in sel if n.lower().endswith(".apk")), sel[0])
+            src_path = share_dir() / pick_name
+        else:
+            from tkinter import filedialog
+            picked = filedialog.askopenfilename(
+                title="选择要推送到设备的文件", parent=root, initialdir=str(share_dir()),
+                filetypes=[("APK 安装包", "*.apk"), ("所有文件", "*.*")])
+            if not picked:
+                return
+            src_path = Path(picked)
+        if not src_path.is_file():
+            messagebox.showinfo("找不到文件", "文件不存在：\n%s" % src_path)
+            return
+        if not adb_path():
+            messagebox.showwarning(
+                "没有找到 adb",
+                "直接推送需要 adb（Android platform-tools，需加入 PATH）。\n\n"
+                "没有 adb 也可以：让锁定的设备在浏览器打开分享地址，\n"
+                "APK 点右侧「安装」按钮，其他文件点一下下载即可。")
+            return
+        open_send_dialog(src_path)
+
+    def open_send_dialog(src_path):
+        """推送 / 安装对话框：
+        · APK 可选「安装到手机」或「只发送到手机」（进「下载」目录）；
+        · 连接 / 配对全自动：自动发现手机无线调试端口，没配对过才要填一次 6 位配对码。"""
+        ip = share_device_ip()
+        dev_name = share_device_name()
+        is_apk = src_path.name.lower().endswith(".apk")
+        dlg = tk.Toplevel(root)
+        dlg.title(L("安装 APK 到「%s」") % dev_name if is_apk
+                  else L("发送文件到「%s」") % dev_name)
+        dlg.configure(bg=BG)
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        try:
+            dlg.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        def alive():
+            try:
+                return bool(dlg.winfo_exists())
+            except Exception:
+                return False
+
+        head_txt = (L("把 %s 发到 %s（%s）") % (src_path.name, dev_name, ip) if is_apk
+                    else L("把 %s 发送到 %s（%s）的「下载」文件夹") % (src_path.name, dev_name, ip))
+        tk.Label(dlg, text=head_txt, bg=BG, fg=FG, font=("微软雅黑", 11, "bold"),
+                 wraplength=600, justify="left").pack(anchor="w", padx=20, pady=(16, 3))
+        state_var = tk.StringVar(
+            value=(L("安装到手机，还是只发送到手机？选一个就行") if is_apk
+                   else L("正在自动查找手机并连接…")))
+        state_lbl = tk.Label(dlg, textvariable=state_var, bg=BG, fg=ACCENT, wraplength=600,
+                             justify="left", font=("微软雅黑", 10, "bold"))
+        state_lbl.pack(anchor="w", padx=20, pady=(0, 0))
+
+        logbox = tk.Text(dlg, height=5, width=72, bg="#0d1a2c", fg=FG, font=("Consolas", 9),
+                         relief="flat", bd=0, padx=10, pady=7, wrap="word",
+                         highlightthickness=1, highlightbackground="#22324d")
+        logbox.configure(state="disabled")
+
+        # —— 首次配对：只在自动连接失败时出现；配对端口自动找，用户只填手机上的 6 位码 ——
+        pair_box = tk.Frame(dlg, bg=CARD, highlightthickness=1, highlightbackground="#22324d")
+        tk.Label(pair_box,
+                 text=L("还没配对过：手机「开发者选项 → 无线调试 → 使用配对码配对设备」"),
+                 bg=CARD, fg=FG, font=("微软雅黑", 9, "bold")).pack(anchor="w", padx=12, pady=(9, 4))
+        pair_row = tk.Frame(pair_box, bg=CARD)
+        pair_row.pack(anchor="w", padx=12, pady=(0, 8))
+        tk.Label(pair_row, text=L("6 位配对码"), bg=CARD, fg=MUTED,
+                 font=("微软雅黑", 9)).pack(side="left")
+        pair_code_var = tk.StringVar(value="")
+        code_entry = ttk.Entry(pair_row, textvariable=pair_code_var, width=10)
+        code_entry.pack(side="left", padx=(6, 10))
+        btn(pair_row, "配对并继续", kind="accent", command=lambda: do_pair_continue(),
+            padx=14, pady=6, font=("微软雅黑", 9, "bold"), parent_bg=CARD).pack(side="left")
+        adv_link = tk.Label(pair_row, text=L("手动填端口"), bg=CARD, fg=MUTED,
+                            font=("微软雅黑", 8), cursor="hand2")
+        adv_link.pack(side="left", padx=(12, 0))
+        adv_row = tk.Frame(pair_box, bg=CARD)
+        tk.Label(adv_row, text=L("配对端口"), bg=CARD, fg=MUTED,
+                 font=("微软雅黑", 9)).pack(side="left")
+        pair_port_var = tk.StringVar(value="")
+        ttk.Entry(adv_row, textvariable=pair_port_var, width=7).pack(side="left", padx=(6, 12))
+        tk.Label(adv_row, text=L("连接端口"), bg=CARD, fg=MUTED,
+                 font=("微软雅黑", 9)).pack(side="left")
+        port_var = tk.StringVar(value="")
+        ttk.Entry(adv_row, textvariable=port_var, width=7).pack(side="left", padx=(6, 0))
+        adv_shown = [False]
+
+        bottom = tk.Frame(dlg, bg=BG)
+        bottom.pack(fill="x", padx=20, pady=(10, 14))
+        btn(bottom, "关闭", command=dlg.destroy, padx=14, pady=9,
+            font=("微软雅黑", 10)).pack(side="right")
+        if is_apk:
+            btn(bottom, "只发送到手机", command=lambda: choose_action("send"),
+                padx=14, pady=9, font=("微软雅黑", 10)).pack(side="right", padx=(0, 8))
+            btn(bottom, "安装到手机", kind="accent", command=lambda: choose_action("install"),
+                padx=16, pady=9, font=("微软雅黑", 10, "bold")).pack(side="right", padx=(0, 8))
+        else:
+            btn(bottom, "发送到手机", kind="accent", command=lambda: choose_action("send"),
+                padx=16, pady=9, font=("微软雅黑", 10, "bold")).pack(side="right", padx=(0, 8))
+
+        q = queue.Queue()
+        busy = [False]
+        action = [None]          # 当前选择的操作：install / send
+        action_done = [False]
+
+        def pump():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except Exception:
+                return
+            try:
+                while True:
+                    fn = q.get_nowait()
+                    try:
+                        fn()
+                    except Exception as e:
+                        log("推送对话框回调出错：%s" % e, "警告")
+            except queue.Empty:
+                pass
+            try:
+                dlg.after(100, pump)
+            except Exception:
+                pass
+
+        def dlog(msg):
+            def _do():
+                if not alive():
+                    return
+                logbox.configure(state="normal")
+                logbox.insert("end", time.strftime("%H:%M:%S  ") + str(msg) + "\n")
+                logbox.see("end")
+                logbox.configure(state="disabled")
+            q.put(_do)
+
+        def set_state(text, color=ACCENT):
+            def _do():
+                if not alive():
+                    return
+                state_var.set(text)
+                state_lbl.configure(fg=color)
+            q.put(_do)
+
+        def recenter():
+            try:
+                dlg.update_idletasks()
+                h = dlg.winfo_reqheight()
+                dlg.geometry("+%d+%d" % (
+                    root.winfo_rootx() + max(0, (root.winfo_width() - 640) // 2),
+                    root.winfo_rooty() + max(0, (root.winfo_height() - h) // 2)))
+            except Exception:
+                pass
+
+        def show_log():
+            def _do():
+                if alive() and not logbox.winfo_ismapped():
+                    logbox.pack(fill="both", expand=True, padx=20, pady=(10, 0), before=bottom)
+                    recenter()
+            q.put(_do)
+
+        def show_pair():
+            def _do():
+                if not alive():
+                    return
+                if not logbox.winfo_ismapped():
+                    logbox.pack(fill="both", expand=True, padx=20, pady=(10, 0), before=bottom)
+                if not pair_box.winfo_ismapped():
+                    pair_box.pack(fill="x", padx=20, pady=(10, 0), before=bottom)
+                try:
+                    code_entry.focus_set()
+                except Exception:
+                    pass
+                recenter()
+            q.put(_do)
+
+        def hide_pair():
+            def _do():
+                if alive():
+                    pair_box.pack_forget()
+                    recenter()
+            q.put(_do)
+
+        def auto_close():
+            def _do():
+                if alive():
+                    try:
+                        dlg.after(1800, dlg.destroy)
+                    except Exception:
+                        pass
+            q.put(_do)
+
+        def toggle_adv(_e=None):
+            adv_shown[0] = not adv_shown[0]
+            if adv_shown[0]:
+                adv_row.pack(anchor="w", padx=12, pady=(0, 9))
+                adv_link.configure(fg=ACCENT)
+            else:
+                adv_row.pack_forget()
+                adv_link.configure(fg=MUTED)
+            recenter()
+
+        adv_link.bind("<Button-1>", toggle_adv)
+
+        def ui_ports():
+            """界面上「手动填端口」填的连接端口 + 上次成功的 + 5555（主线程里调用）"""
+            ports = []
+            try:
+                p = int(port_var.get().strip())
+                if 1 <= p <= 65535:
+                    ports.append(p)
+            except Exception:
+                pass
+            for p in _adb_candidate_ports():
+                if p not in ports:
+                    ports.append(p)
+            return ports
+
+        def transfer(addr, act):
+            """已连上设备后执行安装 / 推送（后台线程里调用）"""
+            do_install = is_apk and act == "install"
+            set_state((L("正在安装 %s …") if do_install else L("正在发送 %s …")) % src_path.name,
+                      ACCENT)
+            try:
+                p = int(addr.rsplit(":", 1)[1]) if addr.count(":") == 1 else None
+            except Exception:
+                p = None
+            if do_install:
+                ok, msg = adb_install_apk(src_path, ip, port=p)
+            else:
+                ok, msg = adb_push_file(src_path, ip, port=p)
+            dlog(msg)
+            if ok:
+                if do_install:
+                    set_state(L("安装成功 ✓"), GREEN)
+                    log(L("APK 已推送到 %s（%s）：%s") % (dev_name, ip, src_path.name), "自动")
+                else:
+                    set_state(L("已发送到手机 ✓") if is_apk else L("发送成功 ✓"), GREEN)
+                    log(L("文件已推送到 %s（%s）：%s") % (dev_name, ip, src_path.name), "自动")
+                action_done[0] = True
+                auto_close()
+                return True
+            set_state(L("安装失败") if do_install else L("发送失败"), RED)
+            log((L("APK 推送安装失败：%s") if do_install else L("文件推送失败：%s"))
+                % (msg.splitlines()[0] if msg else ""), "警告")
+            return False
+
+        def after_connected(addr):
+            dlog(L("已连接：%s") % addr)
+            transfer(addr, action[0] or ("install" if is_apk else "send"))
+
+        def start_flow(act):
+            """选好操作后：自动连手机（已配对直接连，没配对露出 6 位配对码）+ 执行操作"""
+            if action_done[0]:
+                return
+            action[0] = act
+            if busy[0]:
+                return          # 正在连接：action 已记下，连上后按它执行
+            busy[0] = True
+            hide_pair()
+            show_log()
+            set_state(L("正在自动查找手机并连接…"), ACCENT)
+            ports_ui = ui_ports()
+
+            def work():
+                try:
+                    # 1) 已连着：直接干
+                    addr, st = _adb_match_device(adb_connected_devices(), ip)
+                    if addr and st == "device":
+                        after_connected(addr)
+                        return
+                    # 2) 自动发现手机当前的无线调试端口并连接
+                    disc = _adb_discover_ports(ip, use_adb=bool(adb_path()))
+                    ports = list(disc.get("connect", []))
+                    for p in ports_ui:
+                        if p not in ports:
+                            ports.append(p)
+                    if disc.get("connect"):
+                        dlog(L("发现无线调试端口：%s")
+                             % ", ".join(str(x) for x in disc["connect"]))
+                    addr, err = _adb_ensure_device(ip, ports, timeout=10, auto=False)
+                    if addr:
+                        hide_pair()
+                        after_connected(addr)
+                        return
+                    if err and err.startswith("设备未授权"):
+                        set_state(L("设备未授权：请在手机上点「允许」，再点一次按钮"), AMBER)
+                        return
+                    # 3) 没连上 → 十有八九是还没配对：露出配对码输入
+                    if disc.get("pair"):
+                        dlog(L("发现配对端口：%s（手机配对弹窗开着）")
+                             % ", ".join(str(x) for x in disc["pair"]))
+                    set_state(L("手机还没和电脑配对过：在手机上点「使用配对码配对设备」，"
+                                "把弹窗里的 6 位配对码填进来"), AMBER)
+                    show_pair()
+                finally:
+                    busy[0] = False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def choose_action(act):
+            start_flow(act)
+
+        def do_pair_continue():
+            if busy[0] or action_done[0]:
+                return
+            code = pair_code_var.get().strip()
+            if not code:
+                set_state(L("请填写手机上显示的 6 位配对码"), AMBER)
+                try:
+                    code_entry.focus_set()
+                except Exception:
+                    pass
+                return
+            pp = pair_port_var.get().strip() if adv_shown[0] else ""
+            ports_ui = ui_ports()
+            busy[0] = True
+            hide_pair()
+            set_state(L("正在配对…"), ACCENT)
+
+            def work():
+                try:
+                    ok, out = adb_pair_auto(ip, code, pair_port=pp or None)
+                    if out:
+                        dlog(out.splitlines()[0])
+                    if not ok:
+                        set_state(L("配对失败：") + (out.splitlines()[0] if out else L("请检查配对码")),
+                                  RED)
+                        show_pair()
+                        return
+                    log("ADB 配对成功：%s（%s）" % (ip, dev_name), "自动")
+                    set_state(L("配对成功 ✓ 正在连接…"), GREEN)
+                    # 配对后重新发现连接端口（弹窗关闭后广播会刷新）
+                    disc = _adb_discover_ports(ip, use_adb=bool(adb_path()))
+                    ports = list(disc.get("connect", []))
+                    for p in ports_ui:
+                        if p not in ports:
+                            ports.append(p)
+                    addr, err = _adb_ensure_device(ip, ports, timeout=10, auto=False)
+                    if not addr:
+                        disc = _adb_discover_ports(ip, use_adb=bool(adb_path()))
+                        ports2 = list(disc.get("connect", []))
+                        for p in ports:
+                            if p not in ports2:
+                                ports2.append(p)
+                        addr, err = _adb_ensure_device(ip, ports2, timeout=10, auto=False)
+                    if not addr:
+                        if err:
+                            dlog(err.splitlines()[0])
+                        set_state(L("配对成功，但连接失败：确认手机「无线调试」还开着，再点一次操作按钮"),
+                                  AMBER)
+                        return
+                    after_connected(addr)
+                finally:
+                    busy[0] = False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        code_entry.bind("<Return>", lambda e: do_pair_continue())
+        pump()
+        dlg.update_idletasks()
+        recenter()
+        if not is_apk:
+            dlg.after(30, lambda: start_flow("send"))
+
+    def share_cfg_ui_sync():
+        """配置被整体替换（导入 / 恢复出厂）后，把共享页同步成新配置并启停服务"""
+        sc = share_cfg()
+        want = bool(sc.get("enabled"))
+        if want and not share_running():
+            ok, _err = start_share_server()
+            if not ok:
+                want = False
+        elif not want and share_running():
+            stop_share_server()
+        sc["enabled"] = want
+        share_en_var.set(want)
+        share_up_var.set(bool(sc.get("allow_upload")))
+        share_pin_var.set(str(sc.get("pin") or ""))
+        share_port_var.set(str(share_port()))
+        share_ip_var.set(str(share_device().get("ip") or ""))
+        share_name_var.set(share_device_name() if share_device_ip()
+                           else str(share_device().get("name") or ""))
+        refresh_share(force=True)
+
+    share_pin_entry.bind("<Return>", lambda e: save_share_pin())
+    share_pin_entry.bind("<FocusOut>", lambda e: save_share_pin())
+    share_port_entry.bind("<Return>", lambda e: apply_share_port())
+
+    def _share_tick():
+        try:
+            _apply_scan_state()
+            refresh_share()
+        except Exception:
+            pass
+        try:
+            root.after(1200, _share_tick)
+        except Exception:
+            pass
+
+    # 初始化显示：恢复上次的开关状态（实际服务在 main 里已按配置启动）
+    share_en_var.set(bool(share_cfg().get("enabled")) and share_running())
+    share_up_var.set(bool(share_cfg().get("allow_upload")))
+    share_pin_var.set(str(share_cfg().get("pin") or ""))
+    share_ip_var.set(str(share_device().get("ip") or ""))
+    share_name_var.set(share_device_name() if share_device_ip()
+                       else str(share_device().get("name") or ""))
+    refresh_share(force=True)
+    root.after(1200, _share_tick)
 
     # ---------- 日志 ----------
     log_tab = ttk.Frame(content, padding=12)
@@ -7460,6 +12245,7 @@ def build_gui(config):
             fb_var.set(bool(c.get("allow_fallback")))
             auto_var.set(autostart_enabled())
             node_info_var.set(node_summary(node))
+            share_cfg_ui_sync()
             refresh_procs()
             refresh_domains()
             refresh_up()
@@ -7732,6 +12518,10 @@ def build_gui(config):
         except Exception:
             pass
         try:
+            stop_share_server()
+        except Exception:
+            pass
+        try:
             TRAY.remove()
         except Exception:
             pass
@@ -7791,6 +12581,93 @@ def build_gui(config):
 
     # ---------- 托盘 ----------
     global TRAY
+
+    def show_window():
+        """从托盘 / 隐藏 / 最小化状态把面板显示到前台"""
+        try:
+            root.deiconify()
+            try:
+                root.state("normal")
+            except Exception:
+                pass
+            root.lift()
+            try:
+                root.attributes("-topmost", True)
+                root.after(150, lambda: root.attributes("-topmost", False))
+            except Exception:
+                pass
+            root.focus_force()
+        except Exception:
+            pass
+        if status_key.get("s") == "● 后台运行中（托盘可唤醒）":
+            if TAKEN["on"]:
+                set_status("● 系统接管中")
+            else:
+                set_status("● 系统代理已恢复（程序仍在运行）")
+
+    def on_close():
+        if TRAY is None or not getattr(TRAY, "added", False):
+            # 托盘不可用（创建失败 / 任务栏还没就绪）：最小化到任务栏，绝不把窗口藏到找不回来
+            try:
+                root.iconify()
+            except Exception:
+                pass
+            set_status("● 已最小化到任务栏（托盘不可用）")
+            return
+        root.withdraw()
+        set_status("● 后台运行中（托盘可唤醒）")
+
+    def popup_menu(h):
+        """托盘右键菜单（主线程执行）"""
+        try:
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow(h)
+        except Exception:
+            pass
+        menu = user32.CreatePopupMenu()
+        user32.AppendMenuW(menu, 0, 1, L("显示面板"))
+        user32.AppendMenuW(menu, 0, 3, L("恢复系统代理"))
+        user32.AppendMenuW(menu, 0, 4, L("重新接管"))
+        user32.AppendMenuW(menu, 0, 2, L("退出程序"))
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        cmd = user32.TrackPopupMenu(menu, 0x0100, pt.x, pt.y, 0, h, None)
+        user32.DestroyMenu(menu)
+        if cmd == 1:
+            root.after(0, show_window)
+        elif cmd == 2:
+            root.after(0, do_exit)
+        elif cmd == 3:
+            root.after(0, do_restore_proxy)
+        elif cmd == 4:
+            root.after(0, do_takeover)
+
+    # 窗口过程 / 托盘回调里绝不能直接调 Tk API（root.after 等）：在较新的 Python 上会触发
+    # "PyEval_RestoreThread: the function must be called with the GIL held" 直接崩溃。
+    # 回调只往这个队列里塞事件，由主线程定时轮询处理。
+    tray_events = []
+
+    def _drain_tray_events():
+        try:
+            while tray_events:
+                ev = tray_events.pop(0)
+                try:
+                    if ev == "show":
+                        show_window()
+                    elif ev == "popup":
+                        popup_menu(int(root.frame(), 16))
+                    elif ev == "readd":
+                        if TRAY is not None:
+                            TRAY.readd()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            root.after(120, _drain_tray_events)
+        except Exception:
+            pass
+
     root.update_idletasks()
     try:
         hwnd = int(root.frame(), 16)
@@ -7800,34 +12677,32 @@ def build_gui(config):
             user32.CallWindowProcW.argtypes = [WNDPROC, wintypes.HWND, wintypes.UINT,
                                                wintypes.WPARAM, wintypes.LPARAM]
             user32.CallWindowProcW.restype = ctypes.c_ssize_t
+            # 64 位下不声明参数 / 返回值类型，指针会被截断：SetWindowLongPtrW 传指针直接抛
+            # OverflowError（以前被 except 吞掉 → 窗口过程没换成、TRAY=None → 关窗后既没
+            # 托盘图标也唤不回来）。32 位系统没有 SetWindowLongPtrW，改用 SetWindowLongW。
+            set_long = user32.SetWindowLongPtrW if sys.maxsize > 2 ** 32 else user32.SetWindowLongW
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            set_long.restype = ctypes.c_void_p
+            wake_msg = _wake_message_id()
+            taskbar_msg = _register_window_message("TaskbarCreated")
             old_proc = [None]
 
             def wndproc(h, msg, wparam, lparam):
                 try:
-                    if msg == 0x0400 + 100:  # 托盘回调
+                    if msg == TRAY_CALLBACK_MSG:  # 托盘回调
                         event = lparam & 0xFFFF
-                        if event == 0x0203:  # 双击左键
-                            root.after(0, root.deiconify)
+                        if event in (0x0202, 0x0203):  # 左键单击 / 双击
+                            tray_events.append("show")
                         elif event == 0x0205:  # 右键
-                            def popup():
-                                menu = user32.CreatePopupMenu()
-                                user32.AppendMenuW(menu, 0, 1, "显示面板")
-                                user32.AppendMenuW(menu, 0, 3, "恢复系统代理")
-                                user32.AppendMenuW(menu, 0, 4, "重新接管")
-                                user32.AppendMenuW(menu, 0, 2, "退出程序")
-                                pt = wintypes.POINT()
-                                user32.GetCursorPos(ctypes.byref(pt))
-                                cmd = user32.TrackPopupMenu(menu, 0x0100, pt.x, pt.y, 0, h, None)
-                                user32.DestroyMenu(menu)
-                                if cmd == 1:
-                                    root.after(0, root.deiconify)
-                                elif cmd == 2:
-                                    root.after(0, do_exit)
-                                elif cmd == 3:
-                                    root.after(0, do_restore_proxy)
-                                elif cmd == 4:
-                                    root.after(0, do_takeover)
-                            root.after(0, popup)
+                            tray_events.append("popup")
+                        return 0
+                    if wake_msg and msg == wake_msg:
+                        # 用户再次双击 exe 启动时，已有实例收到这条消息把窗口亮出来
+                        tray_events.append("show")
+                        return 0
+                    if taskbar_msg and msg == taskbar_msg:
+                        # 资源管理器重启后托盘图标会消失，重新挂上
+                        tray_events.append("readd")
                         return 0
                 except Exception:
                     pass
@@ -7837,17 +12712,15 @@ def build_gui(config):
 
             wndproc_ref = WNDPROC(wndproc)
             root._wndproc_ref = wndproc_ref
-            prev = user32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(wndproc_ref, ctypes.c_void_p).value)
+            prev = set_long(hwnd, -4, ctypes.cast(wndproc_ref, ctypes.c_void_p))
             if prev:
-                old_proc[0] = ctypes.cast(prev, WNDPROC)
+                old_proc[0] = WNDPROC(prev)
         TRAY = TrayIcon(hwnd, find_icon() or (CORE_DIR / ICON_NAME),
-                        lambda: root.after(0, root.deiconify), do_exit)
-    except Exception:
+                        show_window, do_exit, root=root)
+    except Exception as e:
         TRAY = None
-
-    def on_close():
-        root.withdraw()
-        set_status("● 后台运行中（托盘可唤醒）")
+        log("托盘初始化失败：%s" % e, "警告")
+    root.after(120, _drain_tray_events)
 
     def tr_tree(w):
         """把控件树里的静态中文换成当前语言。首次调用时记住中文原文，切换语言可反复调用"""
@@ -7913,6 +12786,7 @@ def build_gui(config):
             refresh_domains()
             refresh_up()
             set_node_state()
+            refresh_share(force=True)
         except Exception as e:
             log("切换语言后刷新出错：%s" % e, "错误")
 
@@ -7986,7 +12860,25 @@ def main():
     global RULES, RULES_ENGINE, PROXY_SERVER, PAC_SERVER, PROXY_PORT, OLD_PROXY, SOCKS_SERVER
 
     if not acquire_instance_lock():
-        print("SmartRoute 已在运行，本次启动已取消。")
+        # 已有实例在跑，最常见的情况是它藏在后台（关窗后隐藏 / 开机自启 --tray），用户再点
+        # exe 以为没启动。这里绝不静默退出：让已有实例把窗口亮出来；旧版本没有唤醒通道，
+        # 就明确提示用户怎么处理，而不是让新进程悄悄消失、旧进程继续当看不见的幽灵。
+        note = "本次启动已取消"
+        if "--tray" not in sys.argv[1:]:
+            owner_pid = _read_instance_pid()
+            if owner_pid and _pid_alive(owner_pid):
+                if wake_existing_instance():
+                    note = "已通知它显示窗口"
+            else:
+                # 旧版本没有窗口唤醒通道（也不写 PID 文件）：明确告诉用户怎么处理
+                _show_startup_message(
+                    "检测到已有 SmartRoute 在后台运行，但无法把它的窗口叫出来。\n\n"
+                    "如果屏幕上没有看到它的窗口，说明那是升级前的旧版本（关窗隐藏后没有托盘图标可唤醒）。\n"
+                    "请按 Ctrl+Shift+Esc 打开任务管理器 → 找到 SmartRoute → 结束任务，然后重新打开本程序。\n\n"
+                    "结束旧进程不影响配置，新版本启动后会自动重新接管系统代理。",
+                    title="SmartRoute 已在运行",
+                )
+        print("SmartRoute 已在运行，%s。" % note)
         return False
 
     _ensure_data("rules.json")
@@ -8093,6 +12985,14 @@ def main():
     except Exception as e:
         log("SOCKS5 入口启动失败：%s" % e, "警告")
 
+    # 局域网文件共享：上次开着就自动恢复（端口被占用只记日志，不影响启动）
+    if share_cfg().get("enabled"):
+        _ok_share, _err_share = start_share_server()
+        if _ok_share:
+            log("局域网文件共享已恢复：%s" % share_urls()[0], "自动")
+        else:
+            log("局域网文件共享启动失败：%s" % _err_share, "警告")
+
     # 多功能订阅：上次开着就自动恢复（后台进行，不拖慢界面）
     def _boot_core():
         c = core_cfg()
@@ -8118,7 +13018,11 @@ def main():
 
     root = build_gui({})
     if "--tray" in sys.argv[1:]:
-        root.withdraw()
+        if TRAY is not None:
+            # 先藏起来由托盘接管；TrayIcon 注册失败会自动重试，重试耗尽会把窗口显示出来兜底
+            root.withdraw()
+        else:
+            log("托盘初始化失败，开机自启改为直接显示主窗口", "警告")
     root.mainloop()
 
 
