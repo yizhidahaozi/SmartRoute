@@ -96,6 +96,36 @@ def test_decide_priority():
     check("回环 IP 直连", a == "direct", "%s %s" % (a, why))
 
 
+def test_domain_first():
+    print("== 域名规则优先开关：domain_first ==")
+    base = {"process_rules": {"msedge.exe": "proxy"},
+            "domain_rules": [{"suffix": "baidu.com", "action": "direct"},
+                             {"suffix": "github.com", "action": "proxy"}]}
+    eng = sr.RuleEngine(dict(base))
+    a, why = eng.decide("msedge.exe", "www.baidu.com")
+    check("默认关：进程规则压过域名规则（Edge 的 baidu 也走代理）",
+          a == "proxy" and "进程规则" in why, "%s %s" % (a, why))
+    eng2 = sr.RuleEngine(dict(base, domain_first=True))
+    a, why = eng2.decide("msedge.exe", "www.baidu.com")
+    check("domain_first：域名直连先生效（Edge 的 baidu 直连）",
+          a == "direct" and "域名规则" in why, "%s %s" % (a, why))
+    a, why = eng2.decide("msedge.exe", "github.com")
+    check("domain_first：域名代理规则仍生效", a == "proxy" and "域名规则" in why,
+          "%s %s" % (a, why))
+    a, why = eng2.decide("msedge.exe", "example.com")
+    check("domain_first：未命中域名回落进程规则", a == "proxy" and "进程规则" in why,
+          "%s %s" % (a, why))
+    eng3 = sr.RuleEngine(dict(base))
+    eng3.reload(dict(base, domain_first=True))
+    a, why = eng3.decide("msedge.exe", "www.baidu.com")
+    check("reload 后开关立即生效", a == "direct" and "域名规则" in why, "%s %s" % (a, why))
+    eng4 = sr.RuleEngine({"process_rules": {"a.exe": "proxy"},
+                          "domain_rules": [{"suffix": "x.com", "action": "direct"}]})
+    a, why = eng4.decide("a.exe", "x.com")
+    check("rules 不含 domain_first 键保持旧顺序", a == "proxy" and "进程规则" in why,
+          "%s %s" % (a, why))
+
+
 def test_leak_blocked():
     print("== 防泄漏开关 leak_blocked ==")
     saved = json.loads(json.dumps(sr.RULES))
@@ -2906,7 +2936,7 @@ def test_adb_auto_connect():
 
 
 if __name__ == "__main__":
-    for fn in (test_decide_internal, test_decide_priority, test_leak_blocked,
+    for fn in (test_decide_internal, test_decide_priority, test_domain_first, test_leak_blocked,
                test_pac, test_subscription, test_helpers, test_log_async,
                test_doh, test_doh_fail_closed_direct, test_update, test_import_export,
                test_plain_http_upstream_forwarding,

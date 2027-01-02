@@ -96,6 +96,14 @@ EN = {
     "退出程序": "Exit",
     "开机自启（登录后自动在托盘运行）": "Start on login (tray)",
     "系统代理守护（被其它软件改后自动接回）": "Proxy guard (auto re-apply if changed)",
+    # —— 域名规则页 ——
+    "域名规则优先（先按域名分流，再按进程）": "Domain rules first (domain before process)",
+    "处理方式：直连 = 不经过代理，代理 = 走你的代理软件。下面的开关决定域名规则和进程规则谁先生效。":
+        "Actions: Direct = no proxy, Proxy = via your proxy. The switch below decides which list wins: domain rules or process rules.",
+    "域名规则优先已开启：先按域名规则分流，再按进程规则（浏览器走代理时，设了直连的域名仍直连）":
+        "Domain rules first ON: domain rules apply before process rules (domains set to Direct stay direct even if the browser is set to Proxy)",
+    "域名规则优先已关闭：先按进程规则分流，再按域名规则（默认）":
+        "Domain rules first OFF: process rules apply before domain rules (default)",
     # —— 上游页 ——
     "上游 = 你要借道的那台代理（局域网里的路由器、另一台电脑、别的代理软件）。支持 HTTP / SOCKS5（自动识别）。它和「多功能订阅」二选一：多功能订阅一开，上游自动让位，绝不叠加使用。":
         "Upstream = a proxy you borrow (router, another PC, another proxy app). HTTP / SOCKS5 are auto-detected. It and Multi-Sub are mutually exclusive: enabling it takes over automatically.",
@@ -1332,6 +1340,8 @@ class RuleEngine:
         self.proc = {}
         for k, v in (rules.get("process_rules") or {}).items():
             self.proc[k.lower()] = norm_action(v)
+        # domain_first=True：先按域名规则分流，再按进程规则（默认关，进程规则优先）
+        self.domain_first = bool(rules.get("domain_first"))
         self.domains = []
         for item in (rules.get("domain_rules") or []):
             suf = str(item.get("suffix", "")).lower().strip(".")
@@ -1464,11 +1474,24 @@ class RuleEngine:
         """返回 (动作, 理由)。动作：direct 直连 / proxy 代理"""
         host_l = host.lower().rstrip(".")
         proc_key = (proc_name or "").lower()
-        if proc_key in self.proc:
-            return self.proc[proc_key], "进程规则：%s" % proc_name
+        proc_action = self.proc.get(proc_key)
+        dom_action = dom_suf = None
         for suf, action in self.domains:
             if host_l == suf or host_l.endswith("." + suf):
-                return action, "域名规则：.%s" % suf
+                dom_action, dom_suf = action, suf
+                break
+        if self.domain_first:
+            # 域名规则优先：先按域名分流，再按进程。适合「浏览器走代理，但里面某些域名直连」
+            if dom_action is not None:
+                return dom_action, "域名规则：.%s" % dom_suf
+            if proc_action is not None:
+                return proc_action, "进程规则：%s" % proc_name
+        else:
+            # 默认：进程规则优先（老版本行为）
+            if proc_action is not None:
+                return proc_action, "进程规则：%s" % proc_name
+            if dom_action is not None:
+                return dom_action, "域名规则：.%s" % dom_suf
         if (not host_l or host_l in ("localhost",) or host_l.endswith(".local")
                 or host_l.endswith(".lan") or host_l.startswith("127.")
                 or host_l.startswith("10.") or host_l.startswith("192.168.")
@@ -9370,13 +9393,34 @@ def build_gui(config):
     # ---------- 域名规则 ----------
     dom_tab = ttk.Frame(content, padding=12)
     _register_page(dom_tab, "域名规则")
-    dom_tab.rowconfigure(1, weight=1)
+    dom_tab.rowconfigure(2, weight=1)
     dom_tab.columnconfigure(0, weight=1)
-    ttk.Label(dom_tab, text="规则越具体越优先：进程规则 > 域名规则 > 智能判断。"
-                           "处理方式：直连 = 不经过代理，代理 = 走你的代理软件",
-              foreground=MUTED, wraplength=760).grid(row=0, column=0, sticky="w", pady=(0, 10))
+    ttk.Label(dom_tab, text="处理方式：直连 = 不经过代理，代理 = 走你的代理软件。"
+              "下面的开关决定域名规则和进程规则谁先生效。",
+              foreground=MUTED, wraplength=760).grid(row=0, column=0, sticky="w", pady=(0, 8))
+    dom_first_row = ttk.Frame(dom_tab)
+    dom_first_row.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+    dom_first_var = tk.BooleanVar(value=bool(RULES.get("domain_first")))
+
+    def on_dom_first():
+        want = bool(dom_first_var.get())
+        RULES["domain_first"] = want
+        save_rules_quiet()
+        eng = globals().get("RULES_ENGINE")
+        if eng is not None:
+            try:
+                eng.reload(RULES)
+            except Exception:
+                pass
+        log("域名规则优先已%s：%s" % (
+            "开启：先按域名规则分流，再按进程规则（浏览器走代理时，设了直连的域名仍直连）"
+            if want else "关闭：先按进程规则分流，再按域名规则（默认）"),
+            "自动")
+
+    ToggleSwitch(dom_first_row, "域名规则优先（先按域名分流，再按进程）", dom_first_var,
+                 command=on_dom_first, parent_bg=BG).pack(side="left")
     dom_box = ttk.Frame(dom_tab, style="Card.TFrame")
-    dom_box.grid(row=1, column=0, sticky="nsew")
+    dom_box.grid(row=2, column=0, sticky="nsew")
     dom_box.rowconfigure(0, weight=1)
     dom_box.columnconfigure(0, weight=1)
     dtree = ttk.Treeview(dom_box, columns=("suffix", "action"), show="headings")
@@ -9389,7 +9433,7 @@ def build_gui(config):
     dsb.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
     dtree.configure(yscrollcommand=dsb.set)
     dbtns = ttk.Frame(dom_tab)
-    dbtns.grid(row=2, column=0, sticky="ew", pady=(10, 4))
+    dbtns.grid(row=3, column=0, sticky="ew", pady=(10, 4))
     dbtns.columnconfigure(0, weight=1)
     dbtns.columnconfigure(1, weight=1)
     btn(dbtns, "+ 添加域名规则", command=lambda: add_domain()
