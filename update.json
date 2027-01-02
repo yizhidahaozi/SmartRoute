@@ -2,5 +2,6 @@
   "version": "2.6.1",
   "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.6.1/SmartRoute-v2.6.1-win64.exe",
   "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.6.1",
+  "sha256": "4533052f44c1355f320a110454fca3fe9009894919725b411e34366c3107c8ca",
   "notes": "v2.6.1：新增「域名规则优先」开关——「域名规则」页顶部一键切换域名规则与进程规则的先后顺序（rules.json 的 domain_first 字段）。典型用法：浏览器进程设为走代理时，里面设了直连的国内域名仍按域名规则直连，其余流量照常走代理；开关保存配置并立即生效，无需重启。"
 }
