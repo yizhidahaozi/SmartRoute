@@ -2,11 +2,11 @@
 
 **核心：智能 / 自动 / 科技。** 一个 EXE、一个窗口，双击即用。
 
-![version](https://img.shields.io/badge/version-v2.6.0-blue)
+![version](https://img.shields.io/badge/version-v2.6.1-blue)
 ![python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![deps](https://img.shields.io/badge/dependencies-standard%20library%20only-success)
-![tests](https://img.shields.io/badge/tests-387%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-393%20passed-brightgreen)
 ![lang](https://img.shields.io/badge/UI-中文%20%2F%20English-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -87,9 +87,9 @@ https://raw.githubusercontent.com/yizhidahaozi/SmartRoute/main/update.json
 
 ```json
 {
-  "version": "2.6.0",
-  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.6.0/SmartRoute-v2.6.0-win64.exe",
-  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.6.0",
+  "version": "2.6.1",
+  "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.6.1/SmartRoute-v2.6.1-win64.exe",
+  "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.6.1",
   "sha256": "主程序 SHA256，下载后自动核对",
   "notes": "这一版改了什么"
 }
@@ -369,9 +369,14 @@ SmartRoute 的出发点就一句话：**让分流这件事从“要配置”变�
 - 请通过官方发布渠道下载节点内核 `xray.exe`，本项目不附带该内核。
 - 本项目采用 **MIT License** 开源，详见仓库根目录的 [`LICENSE`](LICENSE) 文件：可以自由使用、修改、分发（包括商用），保留版权声明与许可声明即可，软件按“现状”提供、不附带任何担保。
 - 仓库里直接放的是源码和资源，没有提交打包好的 `SmartRoute.exe` 和源码压缩包：想自己打包可运行 `build.bat`（需要 Python 3.10+ 和 PyInstaller），想要现成可执行文件可看 Releases 或自己构建。
-- 自动打包：仓库带 GitHub Actions 工作流（`.github/workflows/build.yml`），推送 `v*` 标签时自动跑 `tests.py` → PyInstaller 打包 → 用 `package.py` 生成 `SmartRoute-<标签>-win64.exe` 与 `SmartRoute-<标签>-source.zip` → 自动上传到对应 Release；也可以在 Actions 页面手动运行（只打包，产物在 Artifacts 里）。本机等价命令：`python tests.py` → `python -m PyInstaller SmartRoute.spec --noconfirm --clean` → `python package.py --tag v2.6.0`。
+- 自动打包：仓库带 GitHub Actions 工作流（`.github/workflows/build.yml`），推送 `v*` 标签时自动跑 `tests.py` → PyInstaller 打包 → 用 `package.py` 生成 `SmartRoute-<标签>-win64.exe` 与 `SmartRoute-<标签>-source.zip` → 自动上传到对应 Release；也可以在 Actions 页面手动运行（只打包，产物在 Artifacts 里）。本机等价命令：`python tests.py` → `python -m PyInstaller SmartRoute.spec --noconfirm --clean` → `python package.py --tag v2.6.1`。
 
 ## 版本记录
+
+### v2.6.1
+
+- **新增：「域名规则优先」开关** —— 「域名规则」页顶部新增「域名规则优先（先按域名分流，再按进程）」开关（对应 `rules.json` 的 `domain_first` 字段，默认关、保持原来「进程规则 > 域名规则」的顺序）。典型场景：给 `msedge.exe` 设了「走代理」，但希望 Edge 里打开的国内网站仍然直连——打开开关后先查域名规则再查进程规则，设了直连的域名就能生效，其余流量仍按进程规则走代理。开关保存到配置并立即生效（无需重启）。
+- **测试**：新增域名规则优先开关的 6 项回归（默认顺序不变、开关后域名直连 / 代理先生效、未命中域名回落进程规则、reload 立即生效、缺字段兼容旧配置），总计 393 项全部通过。
 
 ### v2.6.0
 
