@@ -2,5 +2,6 @@
   "version": "2.6.0",
   "url": "https://github.com/yizhidahaozi/SmartRoute/releases/download/v2.6.0/SmartRoute-v2.6.0-win64.exe",
   "page": "https://github.com/yizhidahaozi/SmartRoute/releases/tag/v2.6.0",
+  "sha256": "2dd6f0903d16d60958043dd3fa8f5ed3f7852ab5cb18e0dc0abb5440c90cab1b",
   "notes": "v2.6.0：新增局域网文件共享——默认免口令直连，手机用浏览器访问 http://本机IP:8666 即可互传文件；可按 IP + 名称锁定分享对象，APK 自动通过无线调试配对并一键安装到手机（也可只发送到 Download），支持拖拽上传、搜索与断点下载；扫描局域网设备时自动识别设备名与品牌（mDNS / NetBIOS / UA / OUI / 一加机型等）；共享页改为折叠式排版，文件列表占满窗口并可顺滑滚动。修复部分情况下进程在运行但窗口不显示 / 托盘图标丢失的问题。"
 }
